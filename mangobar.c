@@ -971,6 +971,14 @@ static struct fcft_font *font_for_scale(int scale) {
   return cache[scale];
 }
 
+// Slight extra glyph thickness for all text and icons, to approximate the
+// heavier look of Pango/Cairo rendering (fcft draws a bit thinner). The glyph
+// coverage is re-composited shifted by 1px right and 1px down at low opacity,
+// i.e. a fractional stroke increase. 0 disables; 0xFFFF is a full 1px smear.
+#ifndef MANGOBAR_GLYPH_THICKEN
+#define MANGOBAR_GLYPH_THICKEN 0x9900
+#endif
+
 static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
                           pixman_image_t *fg, pixman_image_t *fg_mask,
                           pixman_image_t *bg, pixman_color_t *fg_color,
@@ -1019,6 +1027,19 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
           &(pixman_color_t){0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF});
       pixman_image_composite32(PIXMAN_OP_OVER, g->pix, mask, fg_mask, 0, 0, 0,
                                0, gx, (int32_t)dy - g->y, g->width, g->height);
+      if (MANGOBAR_GLYPH_THICKEN &&
+          pixman_image_get_format(g->pix) != PIXMAN_a8r8g8b8) {
+        const uint16_t a = MANGOBAR_GLYPH_THICKEN;
+        pixman_image_t *wm = pixman_image_create_solid_fill(
+            &(pixman_color_t){a, a, a, a});
+        pixman_image_composite32(PIXMAN_OP_OVER, g->pix, wm, fg_mask, 0, 0, 0,
+                                 0, gx + 1, (int32_t)dy - g->y, g->width,
+                                 g->height);
+        pixman_image_composite32(PIXMAN_OP_OVER, g->pix, wm, fg_mask, 0, 0, 0,
+                                 0, gx, (int32_t)dy - g->y + 1, g->width,
+                                 g->height);
+        pixman_image_unref(wm);
+      }
       pixman_image_unref(mask);
     }
     if (bg && bg_color)

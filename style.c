@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #define MANGOBAR_MAX_IMPORT_DEPTH 8
@@ -1021,15 +1022,40 @@ Style style_resolve_module_only(const StyleSheet *ss, const char *module,
   return s;
 }
 
+// Map a CSS font-weight (keyword or number) to a fontconfig weight name.
+// Unknown values are passed through so fontconfig names still work.
+static const char *css_weight_to_fc(const char *w) {
+  if (!w || !*w || !strcasecmp(w, "normal") || !strcasecmp(w, "regular") ||
+      !strcmp(w, "400"))
+    return "regular";
+  if (!strcasecmp(w, "bold") || !strcmp(w, "700"))
+    return "bold";
+  if (!strcmp(w, "100") || !strcmp(w, "200"))
+    return "light";
+  if (!strcmp(w, "300"))
+    return "light";
+  if (!strcmp(w, "500"))
+    return "medium";
+  if (!strcmp(w, "600"))
+    return "demibold";
+  if (!strcmp(w, "800") || !strcmp(w, "900"))
+    return "extrabold";
+  return w;
+}
+
 const char *style_font_string(const StyleSheet *ss, const char *fallback) {
   if (!ss->font_set || !ss->font_family[0])
     return fallback;
   static char buf[256];
   const char *weight = ss->font_weight[0] ? ss->font_weight : "Regular";
   int size = ss->font_size > 0 ? ss->font_size : 12;
-  // fcft format: family:style=weight:size=N
-  snprintf(buf, sizeof(buf), "%s:style=%s:size=%d", ss->font_family, weight,
-           size);
+  // fcft format: family:style=Name:weight=fc-weight:size=N
+  // `style=` only matches a face literally named so (e.g. "Bold"), and is not
+  // applied to fallback fonts (such as a Nerd Font symbols font with only a
+  // Regular face). `weight=` is a real fontconfig weight, so fallback fonts
+  // are matched by weight and fontconfig can synthesize bold for them.
+  snprintf(buf, sizeof(buf), "%s:style=%s:weight=%s:size=%d", ss->font_family,
+           weight, css_weight_to_fc(weight), size);
   return buf;
 }
 
