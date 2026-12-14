@@ -162,6 +162,8 @@ typedef struct {
   MangoMaxLen max_lens[MANGOBAR_MAX_LENS];
   int max_len_count;
   char css_path[512];
+  bool hot_reload_config;
+  bool hot_reload_style;
 } MangoConfig;
 
 typedef struct {

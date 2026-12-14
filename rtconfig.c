@@ -893,6 +893,8 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->right_order[cfg->right_count++] = M_VOLUME;
   cfg->right_order[cfg->right_count++] = M_CLOCK_TIME;
   cfg->css_path[0] = '\0';
+  cfg->hot_reload_config = false;
+  cfg->hot_reload_style = false;
 }
 
 void mango_config_defaults(void) {
@@ -935,6 +937,12 @@ static int parse_object_into(cJSON *root, MangoConfig *cfg) {
   if ((v = cJSON_GetObjectItemCaseSensitive(root, "buffer-scale")) &&
       cJSON_IsNumber(v) && v->valueint > 0)
     cfg->buffer_scale = v->valueint;
+  if ((v = cJSON_GetObjectItemCaseSensitive(root, "hot-reload-config")) &&
+      cJSON_IsBool(v))
+    cfg->hot_reload_config = cJSON_IsTrue(v);
+  if ((v = cJSON_GetObjectItemCaseSensitive(root, "hot-reload-style")) &&
+      cJSON_IsBool(v))
+    cfg->hot_reload_style = cJSON_IsTrue(v);
   if ((v = cJSON_GetObjectItemCaseSensitive(root, "scroll-interval")) &&
       cJSON_IsNumber(v) && v->valueint >= 0)
     cfg->scroll_interval = v->valueint;

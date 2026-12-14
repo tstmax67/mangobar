@@ -203,3 +203,42 @@ all other modules only display it when `tooltip-format` is set.
 "cpu": { "format": "{usage}%", "tooltip-format": "Load: {load}" },
 "battery": { "tooltip-format": "{status}, {percent}%" }
 ```
+
+## Hot reload
+
+mangobar can re-apply the config and style without restarting the bar
+Hot reload is off by default; enable them with a top-level options:
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hot-reload-config` | bool | `false` | Reload when the config file changes |
+| `hot-reload-style` | bool | `false` | Reload when the CSS file (or a CSS `@import`) changes |
+
+```jsonc
+{
+  "hot-reload-config": true,
+  "hot-reload-style": true
+}
+```
+
+With this option off, changes to the file are ignored until the next restart
+or `SIGUSR1`. In profile mode (a root array) the options are read from the first profile.
+
+Send `SIGUSR1` to reload both at any time, regardless of these options:
+
+```sh
+pkill -USR1 mangobar
+```
+
+The new files are parsed first and only swapped in if they are valid. If the
+config or CSS has an error, the bar keeps running with the previous settings
+and the reason is printed to stderr. Symlinked files (dotfile managers, Nix)
+are followed, and editors that save through a temporary file work too.
+
+Keep in mind:
+
+- Format-alt toggles are reset on reload.
+- Custom module commands run again right after a reload; their last output is
+  kept meanwhile.
+- The built-in default config/style is used (and reloaded on `SIGUSR1`) when no
+  file is found at startup; files created later are not picked up on their own.

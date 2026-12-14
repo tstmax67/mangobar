@@ -73,6 +73,10 @@ void style_sheet_init(StyleSheet *ss);
 
 // Load CSS from file; 0 on success, -1 on failure
 int style_sheet_load(StyleSheet *ss, const char *path);
+// Files read by the last style_sheet_load(): the sheet itself plus every
+// @import. Paths are tilde-expanded.
+int style_loaded_file_count(void);
+const char *style_loaded_file(int i);
 // Parse CSS text into the style sheet; returns 0 on success
 int style_sheet_parse(StyleSheet *ss, const char *buf);
 

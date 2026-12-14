@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #define MANGOBAR_MAX_IMPORT_DEPTH 8
+#define MANGOBAR_MAX_LOADED_FILES 32
 
 static void apply_rule(Style *dst, const StyleRule *r);
 static int style_parse_internal(StyleSheet *ss, const char *buf,
@@ -860,6 +861,23 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
   return 0;
 }
 
+static char g_loaded_files[MANGOBAR_MAX_LOADED_FILES][PATH_MAX];
+static int g_loaded_file_count;
+
+int style_loaded_file_count(void) { return g_loaded_file_count; }
+
+const char *style_loaded_file(int i) {
+  return i >= 0 && i < g_loaded_file_count ? g_loaded_files[i] : NULL;
+}
+
+static void note_loaded_file(const char *path) {
+  for (int i = 0; i < g_loaded_file_count; i++)
+    if (strcmp(g_loaded_files[i], path) == 0)
+      return;
+  if (g_loaded_file_count < MANGOBAR_MAX_LOADED_FILES)
+    snprintf(g_loaded_files[g_loaded_file_count++], PATH_MAX, "%s", path);
+}
+
 static int style_load_recursive(StyleSheet *ss, const char *path,
                                 char (*stack)[PATH_MAX], int depth) {
   if (depth >= MANGOBAR_MAX_IMPORT_DEPTH) {
@@ -879,6 +897,9 @@ static int style_load_recursive(StyleSheet *ss, const char *path,
   }
   snprintf(stack[depth], PATH_MAX, "%s", canon);
 
+  // Remember the file even when unreadable so that creating it later
+  // triggers a reload.
+  note_loaded_file(real);
   char *buf = read_file(real);
   if (!buf) {
     fprintf(stderr, "mangobar: cannot read css file: %s\n", real);
@@ -903,6 +924,7 @@ int style_sheet_parse(StyleSheet *ss, const char *buf) {
 }
 
 int style_sheet_load(StyleSheet *ss, const char *path) {
+  g_loaded_file_count = 0;
   char stack[MANGOBAR_MAX_IMPORT_DEPTH][PATH_MAX];
   return style_load_recursive(ss, path, stack, 0);
 }
