@@ -1,5 +1,7 @@
 # mangobar
 
+> **Note:** This is a fork of [mangobar](https://github.com/mangowm/mangobar) with ongoing feature additions and customizations.
+
 A Wayland status bar for mangowm, built on `wlr-layer-shell`.
 The system tray (StatusNotifierItem / DBusMenu) is inspired by
 [swaybar](https://github.com/swaywm/sway) and [waybar](https://github.com/Alexays/Waybar).

@@ -11,6 +11,7 @@
 #define MANGOBAR_MAX_CUSTOM 64
 #define MANGOBAR_MAX_BATTERIES 16
 #define MANGOBAR_MAX_ALTS 128
+#define MANGOBAR_MAX_TOOLTIPS 128
 #define MANGOBAR_MAX_ICONS 64
 #define MANGOBAR_MAX_LENS 128
 #define MANGOBAR_MAX_CONFIGS 64
@@ -77,6 +78,12 @@ typedef struct {
   char module[32]; /* internal module name, e.g. "cpu", "custom-power" */
   char fmt[256];   /* format-alt string */
 } MangoAltFormat;
+
+typedef struct {
+  char module[32]; /* internal module name */
+  char fmt[256];   /* tooltip-format string (empty = built-in default) */
+  bool disabled;   /* "tooltip": false */
+} MangoTooltipFormat;
 
 typedef struct {
   char module[32]; /* internal module name */
@@ -150,6 +157,8 @@ typedef struct {
   int action_count;
   MangoAltFormat alts[MANGOBAR_MAX_ALTS];
   int alt_count;
+  MangoTooltipFormat tooltips[MANGOBAR_MAX_TOOLTIPS];
+  int tooltip_count;
   MangoMaxLen max_lens[MANGOBAR_MAX_LENS];
   int max_len_count;
   char css_path[512];

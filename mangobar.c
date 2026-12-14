@@ -442,6 +442,7 @@ typedef struct {
   char module[64];
   int tag; // -1 = not a tag
   uint32_t x1, x2; // logical coords
+  char text[160]; // rendered text (tooltip fallback)
 } Hotspot;
 
 typedef struct {
@@ -1000,12 +1001,13 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
 }
 
 // ---------- Hotspots ----------
-static void record_hotspot(Bar *bar, const char *module, int tag, uint32_t x1,
-                           uint32_t x2) {
+static void record_hotspot(Bar *bar, const char *module, const char *text,
+                           int tag, uint32_t x1, uint32_t x2) {
   if (bar->hotspot_count >= MAX_HOTSPOTS)
     return;
   Hotspot *h = &bar->hotspots[bar->hotspot_count++];
   snprintf(h->module, sizeof(h->module), "%s", module ? module : "");
+  snprintf(h->text, sizeof(h->text), "%s", text ? text : "");
   h->tag = tag;
   h->x1 = x1;
   h->x2 = x2;
@@ -1059,7 +1061,7 @@ static EntryGeom layout_module(Bar *bar, const char *module, int tag,
   g.end = x + mw;
   if (g.end > group_max)
     g.end = group_max;
-  record_hotspot(bar, module, tag, g.x0, g.end);
+  record_hotspot(bar, module, text, tag, g.x0, g.end);
   return g;
 }
 
@@ -2649,6 +2651,7 @@ static void registry_global(void *data, struct wl_registry *registry,
 
 // Called when the menu/popup state references an output that is going away.
 static void menu_output_removed(struct wl_output *output);
+static void tooltip_hide(void);
 
 static void registry_global_remove(void *data, struct wl_registry *registry,
                                    uint32_t name) {
@@ -2657,8 +2660,10 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
     if (bar->registry_name != name)
       continue;
     // Clear pointer state referencing this bar.
-    if (pointer_bar == bar)
+    if (pointer_bar == bar) {
+      tooltip_hide();
       pointer_bar = NULL;
+    }
     menu_output_removed(bar->wl_output);
     // Destroy Wayland resources.
     bar_destroy_surface(bar);
@@ -3309,6 +3314,9 @@ static void menu_activate_submenu_row(int row) {
   menu_close();
 }
 
+// 0 = menu font; >0 = tooltip font size; -1 = tooltip using the bar font size
+static int g_tip_font;
+
 // Build a Pango font from the fcft font string
 static PangoFontDescription *build_menu_font(void) {
   PangoFontDescription *fd = pango_font_description_new();
@@ -3329,6 +3337,9 @@ static PangoFontDescription *build_menu_font(void) {
     snprintf(fam, sizeof(fam), "%s", p);
     p = p + strlen(p);
   }
+  // #tooltip font-family overrides the family only (size/style stay)
+  if (g_tip_font != 0 && g_style_sheet.tooltip_font_family[0])
+    snprintf(fam, sizeof(fam), "%s", g_style_sheet.tooltip_font_family);
   while (*p) {
     if (*p == ':')
       p++;
@@ -3352,10 +3363,18 @@ static PangoFontDescription *build_menu_font(void) {
       }
     }
   }
-  if (g_style_sheet.menu_font_size > 0)
+  if (g_tip_font != 0) {
+    // Tooltip: #tooltip font-size, otherwise the bar's font size
+    if (g_tip_font > 0)
+      size = g_tip_font;
+  } else if (g_style_sheet.menu_font_size > 0)
     size = g_style_sheet.menu_font_size;
-  if (g_style_sheet.font_weight[0] &&
-      strcasestr(g_style_sheet.font_weight, "bold"))
+  const char *wt = g_style_sheet.font_weight;
+  if (g_tip_font != 0 && g_style_sheet.tooltip_font_weight[0]) {
+    wt = g_style_sheet.tooltip_font_weight; // explicit #tooltip weight wins
+    bold = false;
+  }
+  if (wt[0] && (strcasestr(wt, "bold") || atoi(wt) >= 600))
     bold = true;
   if (size <= 0)
     size = 12;
@@ -4000,6 +4019,409 @@ static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly) {
   menu_refresh(popup.menu);
 }
 
+// ---------- Tooltips ----------
+// Hovering a module for ~500ms shows a small overlay with details (like
+// waybar). The surface has an empty input region, so it never steals the
+// pointer from the bar.
+#define TOOLTIP_DELAY_MS 500
+#define TOOLTIP_GAP 2 // px between the bar and the tooltip
+typedef struct {
+  struct wl_surface *surface;
+  struct zwlr_layer_surface_v1 *layer_surface;
+  Bar *bar;
+  char key[64];      // module (+tag) the tooltip belongs to
+  char text[512];
+  int x;             // anchor x (output-local, logical)
+  uint32_t scale, width, height;
+  int pad_l, pad_r;
+  uint64_t since;    // hover start; 0 = idle
+  bool shown;
+} Tooltip;
+static Tooltip tip;
+
+static void tooltip_hide(void) {
+  if (tip.layer_surface)
+    zwlr_layer_surface_v1_destroy(tip.layer_surface);
+  if (tip.surface)
+    wl_surface_destroy(tip.surface);
+  memset(&tip, 0, sizeof(tip));
+}
+
+static int tooltip_battery_index(const char *module) {
+  for (int i = 0; i < g_cfg.battery_count; i++)
+    if (strcmp(g_cfg.batteries[i].name, module) == 0)
+      return i;
+  return -1;
+}
+
+static const MangoTooltipFormat *tooltip_cfg(const char *module) {
+  for (int i = 0; i < g_cfg.tooltip_count; i++)
+    if (strcmp(g_cfg.tooltips[i].module, module) == 0)
+      return &g_cfg.tooltips[i];
+  return NULL;
+}
+
+// Build the tooltip text for a module; returns false when there is none.
+// A module only gets a tooltip when it has "tooltip-format", except clock,
+// title and network, which keep a built-in default. "tooltip": false
+// disables any of them.
+static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
+  const char *m = h->module;
+  if (bar->profile)
+    g_cfg_ptr = &bar->profile->config;
+  out[0] = '\0';
+  const MangoTooltipFormat *tf = tooltip_cfg(m);
+  if (tf && tf->disabled)
+    return false;
+  const char *fmt = tf && tf->fmt[0] ? tf->fmt : NULL;
+  int bi = tooltip_battery_index(m);
+
+  if (bi >= 0) {
+    if (!fmt)
+      return false;
+    MangoBatteryCfg *bc = &g_cfg.batteries[bi];
+    const char *icon;
+    if (strncmp(bar->battery_status[bi], "Charging", 8) == 0)
+      icon = bc->icon_charging;
+    else if (strncmp(bar->battery_status[bi], "Full", 4) == 0)
+      icon = bc->icon_full;
+    else
+      icon = level_icon(bc->icons, bc->icon_count, bar->battery_pct[bi]);
+    format_battery(fmt, bar->battery_pct[bi], bar->battery_status[bi], icon,
+                   bar->battery_on_ac[bi] ? bc->icon_ac : "", out, n);
+  } else if (!strcmp(m, "cpu")) {
+    if (!fmt)
+      return false;
+    char u[16], l[32];
+    snprintf(u, sizeof(u), "%d", bar->cpu_pct);
+    snprintf(l, sizeof(l), "%.2f", bar->cpu_load);
+    format_value_full(fmt, u, l, "", out, n);
+  } else if (!strcmp(m, "mem")) {
+    if (!fmt)
+      return false;
+    format_int(fmt, bar->mem_pct, "", out, n);
+  } else if (!strcmp(m, "brightness")) {
+    if (!fmt)
+      return false;
+    format_int(fmt, bar->brightness_pct, level_icon(g_cfg.brightness_icons,
+               g_cfg.brightness_icon_count, bar->brightness_pct), out, n);
+  } else if (!strcmp(m, "volume")) {
+    if (!fmt)
+      return false;
+    const char *icon = bar->volume_muted
+                           ? g_cfg.volume_muted_icon
+                           : level_icon(g_cfg.volume_icons,
+                                        g_cfg.volume_icon_count,
+                                        bar->volume_pct);
+    format_volume(fmt, bar->volume_pct, icon,
+                  bar->volume_bt ? g_cfg.volume_bt_icon : "", out, n);
+  } else if (!strcmp(m, "layout")) {
+    if (!fmt)
+      return false;
+    format_value(fmt, bar->layout, "", out, n);
+  } else if (!strcmp(m, "keymode")) {
+    if (!fmt)
+      return false;
+    format_value(fmt, bar->keymode, "", out, n);
+  } else if (!strcmp(m, "keyboardlayout")) {
+    if (!fmt)
+      return false;
+    format_keyboardlayout(fmt, &bar->kb_layout, out, n);
+  } else if (!strcmp(m, "hideclients")) {
+    if (!fmt)
+      return false;
+    format_int(fmt, bar->hideclients, "", out, n);
+  } else if (!strcmp(m, "tray")) {
+    if (!fmt)
+      return false;
+    const FmtArg a[] = {{"{id}", h->text}, {"{}", h->text}};
+    format_expand(fmt, a, LENGTH(a), out, n);
+  } else if (!strcmp(m, "clock") || !strcmp(m, "clock.date")) {
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    strftime(out, n, fmt ? fmt : "%A, %d %B %Y\n%H:%M:%S", &tmv);
+  } else if (!strcmp(m, "title")) {
+    if (fmt) {
+      const FmtArg a[] = {{"{appid}", bar->appid}, {"{title}", bar->title},
+                          {"{}", bar->title}};
+      format_expand(fmt, a, LENGTH(a), out, n);
+    } else {
+      snprintf(out, n, "%s%s%s", bar->title,
+               bar->appid[0] ? "\nApp ID: " : "", bar->appid);
+    }
+  } else if (!strcmp(m, "network")) {
+    char down[32], up[32], strength[16] = "";
+    format_speed(bar->net_rx_kbps, down, sizeof(down));
+    format_speed(bar->net_tx_kbps, up, sizeof(up));
+    const char *status = bar->net_up ? "connected" : "disconnected";
+    const char *type = !bar->net_up ? ""
+                       : bar->net_kind == 2 ? "wifi"
+                       : bar->net_kind == 1 ? "ethernet"
+                                            : "";
+    const char *signal = "";
+    if (bar->net_signal_valid) {
+      int pct = signal_percent(bar->net_dbm);
+      signal = level_icon(g_cfg.network_signal_icons,
+                          g_cfg.network_signal_icon_count, pct);
+      snprintf(strength, sizeof(strength), "%d", pct);
+    }
+    if (fmt) {
+      const char *icon = network_icon(
+          g_cfg.network_icon_wifi, g_cfg.network_icon_ethernet,
+          g_cfg.network_icon_disconnected, bar->net_up, bar->net_kind);
+      format_network(fmt, bar->net_ifname, bar->net_ipaddr, bar->net_ssid,
+                     signal, strength, down, up, status, type, icon, out, n);
+    } else {
+      int off = snprintf(out, n, "%s", bar->net_up ? "Connected" : "Disconnected");
+      if (bar->net_ifname[0])
+        off += snprintf(out + off, n - off, "\nInterface: %s", bar->net_ifname);
+      if (bar->net_ssid[0])
+        off += snprintf(out + off, n - off, "\nSSID: %s", bar->net_ssid);
+      if (bar->net_ipaddr[0])
+        off += snprintf(out + off, n - off, "\nIP: %s", bar->net_ipaddr);
+      if (bar->net_signal_valid)
+        off += snprintf(out + off, n - off, "\nSignal: %d dBm", bar->net_dbm);
+      if (bar->net_up)
+        snprintf(out + off, n - off, "\nDown: %s  Up: %s", down, up);
+    }
+  } else if (!strcmp(m, "tags")) {
+    uint32_t bit = h->tag >= 0 ? 1u << h->tag : 0;
+    const char *state = h->tag < 0          ? "overview"
+                        : (bar->urg & bit)  ? "urgent"
+                        : (bar->mtags & bit) ? "active"
+                        : (bar->ctags & bit) ? "occupied"
+                                             : "empty";
+    char num[16] = "";
+    if (h->tag >= 0)
+      snprintf(num, sizeof(num), "%d", h->tag + 1);
+    if (!fmt)
+      return false;
+    const FmtArg a[] = {{"{tag}", num}, {"{state}", state}, {"{}", num}};
+    format_expand(fmt, a, LENGTH(a), out, n);
+  } else if (!strncmp(m, "custom-", 7)) {
+    if (!fmt)
+      return false;
+    const FmtArg a[] = {{"{text}", h->text}, {"{}", h->text}};
+    format_expand(fmt, a, LENGTH(a), out, n);
+  }
+  return out[0] != '\0';
+}
+
+// Tooltip style, per property: #tooltip, then #bar, then "*", then the
+// built-in bar defaults.
+static Style tooltip_style(void) {
+  Style base = {0};
+  Style bar = style_resolve_module_only(&g_style_sheet, "bar", "");
+  Style star = style_resolve(&g_style_sheet, "*", "");
+  Style tt = style_resolve_module_only(&g_style_sheet, "tooltip", "");
+  Style st = style_overlay(&base, &star);
+  st = style_overlay(&st, &bar);
+  return style_overlay(&st, &tt);
+}
+
+static void tooltip_font_begin(void) {
+  g_tip_font = g_style_sheet.tooltip_font_size > 0
+                   ? g_style_sheet.tooltip_font_size
+                   : -1;
+}
+
+static void tooltip_font_end(void) { g_tip_font = 0; }
+
+static void tooltip_draw(void) {
+  int s = tip.scale;
+  uint32_t bw = tip.width * s, bh = tip.height * s, stride = bw * 4;
+  size_t size = (size_t)stride * bh;
+  int fd = allocate_shm_file(size);
+  if (fd < 0)
+    return;
+  uint32_t *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (data == MAP_FAILED) {
+    close(fd);
+    return;
+  }
+  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+  struct wl_buffer *buf = wl_shm_pool_create_buffer(
+      pool, 0, bw, bh, stride, WL_SHM_FORMAT_ARGB8888);
+  wl_buffer_add_listener(buf, &wl_buffer_listener, NULL);
+  wl_shm_pool_destroy(pool);
+  close(fd);
+
+  cairo_surface_t *cs = cairo_image_surface_create_for_data(
+      (unsigned char *)data, CAIRO_FORMAT_ARGB32, bw, bh, stride);
+  cairo_t *cr = cairo_create(cs);
+  cairo_scale(cr, s, s);
+  Style st = tooltip_style();
+  double bg_r = 0.125, bg_g = 0.106, bg_b = 0.078, bg_a = 1.0;
+  double bd_r = 0.27, bd_g = 0.27, bd_b = 0.27;
+  double fg_r = 0.78, fg_g = 0.54, fg_b = 0.58;
+  if (st.background_set) {
+    argb_to_rgb(st.background, &bg_r, &bg_g, &bg_b);
+    bg_a = (st.background & 0xff) / 255.0;
+  }
+  if (st.border_color_set)
+    argb_to_rgb(st.border_color, &bd_r, &bd_g, &bd_b);
+  if (st.color_set)
+    argb_to_rgb(st.color, &fg_r, &fg_g, &fg_b);
+  double w = tip.width, h = tip.height;
+  double rad = 8;
+  if (st.radius_set)
+    rad = st.radius < 0 ? h / 2 : st.radius; // -1 = pill
+  if (rad > h / 2)
+    rad = h / 2;
+  if (rad > w / 2)
+    rad = w / 2;
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, w - rad - .5, rad + .5, rad, -M_PI / 2, 0);
+  cairo_arc(cr, w - rad - .5, h - rad - .5, rad, 0, M_PI / 2);
+  cairo_arc(cr, rad + .5, h - rad - .5, rad, M_PI / 2, M_PI);
+  cairo_arc(cr, rad + .5, rad + .5, rad, M_PI, 3 * M_PI / 2);
+  cairo_close_path(cr);
+  cairo_set_source_rgba(cr, bg_r, bg_g, bg_b, bg_a);
+  cairo_fill_preserve(cr);
+  cairo_set_source_rgb(cr, bd_r, bd_g, bd_b);
+  cairo_set_line_width(cr, 1);
+  cairo_stroke(cr);
+  tooltip_font_begin();
+  menu_draw_text(cr, tip.text, tip.pad_l, MENU_PAD_V, fg_r, fg_g, fg_b);
+  tooltip_font_end();
+  cairo_destroy(cr);
+  cairo_surface_destroy(cs);
+  munmap(data, size);
+  wl_surface_set_buffer_scale(tip.surface, s);
+  wl_surface_attach(tip.surface, buf, 0, 0);
+  wl_surface_damage_buffer(tip.surface, 0, 0, bw, bh);
+  wl_surface_commit(tip.surface);
+}
+
+static void tooltip_configure(void *data, struct zwlr_layer_surface_v1 *surf,
+                              uint32_t serial, uint32_t w, uint32_t h) {
+  zwlr_layer_surface_v1_ack_configure(surf, serial);
+  if (!tip.shown) {
+    tip.shown = true;
+    tooltip_draw();
+  }
+}
+
+static void tooltip_closed(void *data, struct zwlr_layer_surface_v1 *surf) {
+  tooltip_hide();
+}
+
+static const struct zwlr_layer_surface_v1_listener tooltip_listener = {
+    .configure = tooltip_configure,
+    .closed = tooltip_closed,
+};
+
+static void tooltip_show(void) {
+  if (!tip.bar || !tip.bar->wl_output || popup.open || tip.surface)
+    return;
+  Bar *bar = tip.bar;
+  tip.scale = bar->scale > 0 ? bar->scale : 1;
+  // Measure (multi-line aware)
+  cairo_surface_t *cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+  cairo_t *cr = cairo_create(cs);
+  PangoLayout *l = pango_cairo_create_layout(cr);
+  tooltip_font_begin();
+  PangoFontDescription *fd = build_menu_font();
+  tooltip_font_end();
+  pango_layout_set_font_description(l, fd);
+  pango_font_description_free(fd);
+  pango_layout_set_text(l, tip.text, -1);
+  int tw, th;
+  pango_layout_get_pixel_size(l, &tw, &th);
+  g_object_unref(l);
+  cairo_destroy(cr);
+  cairo_surface_destroy(cs);
+  Style pst = tooltip_style();
+  tip.pad_l = pst.padding_left_set ? pst.padding_left : MENU_PAD_H;
+  tip.pad_r = pst.padding_right_set ? pst.padding_right : MENU_PAD_H;
+  tip.width = tw + tip.pad_l + tip.pad_r;
+  tip.height = th + MENU_PAD_V * 2;
+  int bar_h = bar->logical_h ? (int)bar->logical_h : (int)(bar->height / tip.scale);
+  int ml = tip.x - (int)tip.width / 2;
+  if (ml + (int)tip.width > bar->out_w)
+    ml = bar->out_w - (int)tip.width;
+  if (ml < 0)
+    ml = 0;
+  tip.surface = wl_compositor_create_surface(compositor);
+  // Empty input region: the tooltip never captures the pointer.
+  struct wl_region *empty = wl_compositor_create_region(compositor);
+  wl_surface_set_input_region(tip.surface, empty);
+  wl_region_destroy(empty);
+  tip.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+      layer_shell, tip.surface, bar->wl_output,
+      ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mangobar-tooltip");
+  zwlr_layer_surface_v1_add_listener(tip.layer_surface, &tooltip_listener,
+                                     NULL);
+  zwlr_layer_surface_v1_set_anchor(tip.layer_surface,
+                                   ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                                       ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+  zwlr_layer_surface_v1_set_margin(tip.layer_surface, bar_h + TOOLTIP_GAP, 0,
+                                   0, ml);
+  // -1: ignore the bar's exclusive zone, so the margin is measured from the
+  // top of the screen and the tooltip sits flush under the bar.
+  zwlr_layer_surface_v1_set_exclusive_zone(tip.layer_surface, -1);
+  zwlr_layer_surface_v1_set_size(tip.layer_surface, tip.width, tip.height);
+  wl_surface_commit(tip.surface);
+}
+
+// Called on pointer motion over the bar: tracks the hovered module.
+static void tooltip_motion(Bar *bar, double x) {
+  char key[64] = "";
+  char text[512] = "";
+  int cx = 0;
+  if (bar && !popup.open) {
+    for (int i = 0; i < bar->hotspot_count; i++) {
+      const Hotspot *h = &bar->hotspots[i];
+      if (x >= h->x1 && x < h->x2) {
+        snprintf(key, sizeof(key), "%s#%d", h->module, h->tag);
+        if (tooltip_text(bar, h, text, sizeof(text)))
+          cx = (int)((h->x1 + h->x2) / 2);
+        else
+          key[0] = '\0';
+        break;
+      }
+    }
+    if (!key[0]) {
+      for (int i = 0; i < bar->tray_hotspot_count; i++) {
+        const TrayHotspot *h = &bar->tray_hotspots[i];
+        const char *id = tray_item_id(h->item);
+        if (x >= h->x1 && x < h->x2 && id && *id) {
+          Hotspot th = {.tag = -1};
+          snprintf(th.module, sizeof(th.module), "tray");
+          snprintf(th.text, sizeof(th.text), "%s", id);
+          if (tooltip_text(bar, &th, text, sizeof(text))) {
+            snprintf(key, sizeof(key), "tray#%s", id);
+            cx = (int)((h->x1 + h->x2) / 2);
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (!key[0]) {
+    tooltip_hide();
+    return;
+  }
+  if (tip.bar == bar && !strcmp(tip.key, key)) {
+    snprintf(tip.text, sizeof(tip.text), "%s", text); // keep fresh
+    return;
+  }
+  tooltip_hide();
+  tip.bar = bar;
+  tip.x = cx;
+  snprintf(tip.key, sizeof(tip.key), "%s", key);
+  snprintf(tip.text, sizeof(tip.text), "%s", text);
+  tip.since = now_ms();
+}
+
+static bool tooltip_pending(void) { return tip.since && !tip.surface; }
+
+static void tooltip_tick(void) {
+  if (tooltip_pending() && now_ms() - tip.since >= TOOLTIP_DELAY_MS)
+    tooltip_show();
+}
+
 // ---------- Pointer input ----------
 static void cursor_shape_device_create(void) {
   if (!cursor_shape_manager || !pointer)
@@ -4087,6 +4509,7 @@ static void wl_pointer_leave(void *data, struct wl_pointer *wl_pointer,
   memset(axis_smooth_remainder, 0, sizeof(axis_smooth_remainder));
   frame_has_axis = false;
   axis_stop_mask = 0;
+  tooltip_hide();
   if (pointer_bar) {
     pointer_bar->hover_tag = -1;
     pointer_bar->redraw = true;
@@ -4114,6 +4537,7 @@ static void wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
       pointer_bar->redraw = true;
     }
   }
+  tooltip_motion(popup_pointer ? NULL : pointer_bar, pointer_x);
   if (popup_pointer && pointer_on_sub) {
     update_submenu_hover(pointer_y);
   } else if (popup_pointer) {
@@ -4126,6 +4550,7 @@ static void wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
                               uint32_t state) {
   if (state != WL_POINTER_BUTTON_STATE_PRESSED)
     return;
+  tooltip_hide();
   IPC_LOG("[pointer] button=%u x=%.1f y=%.1f bar=%s popup=%d\n", button,
           pointer_x, pointer_y, pointer_bar ? pointer_bar->name : "-",
           popup.open);
@@ -5460,7 +5885,7 @@ static void event_loop() {
     int timeout = 1000;
     if (sys_refresh)
       timeout = 100;
-    else if (popup.open)
+    else if (popup.open || tooltip_pending())
       timeout = 50;
     {
       Bar *wb;
@@ -5617,6 +6042,7 @@ static void event_loop() {
     }
     // Auto-open submenus on hover
     menu_hover_tick();
+    tooltip_tick();
     // Retry opening the tray menu when its property wasn't ready
     if (popup.pending_id[0] && now_ms() - popup.pending_ms >= 300) {
       MangobarTrayItem *pi = find_tray_item(popup.pending_id);

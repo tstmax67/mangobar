@@ -304,10 +304,38 @@ static void set_module_actions(cJSON *m, const char *module) {
   set_action_smooth_threshold(module, m);
 }
 
+// "tooltip-format" (and "tooltip": false) for any module.
+static void cfg_tooltip(cJSON *m, const char *module) {
+  cJSON *f = cJSON_GetObjectItemCaseSensitive(m, "tooltip-format");
+  cJSON *t = cJSON_GetObjectItemCaseSensitive(m, "tooltip");
+  bool has_fmt = cJSON_IsString(f);
+  bool off = cJSON_IsBool(t) && cJSON_IsFalse(t);
+  if (!has_fmt && !off)
+    return;
+  MangoTooltipFormat *tf = NULL;
+  for (int i = 0; i < parse_target->tooltip_count; i++)
+    if (strcmp(parse_target->tooltips[i].module, module) == 0)
+      tf = &parse_target->tooltips[i];
+  if (!tf) {
+    if (parse_target->tooltip_count >= MANGOBAR_MAX_TOOLTIPS)
+      return;
+    tf = &parse_target->tooltips[parse_target->tooltip_count++];
+    snprintf(tf->module, sizeof(tf->module), "%s", module);
+  }
+  tf->disabled = off;
+  if (has_fmt) {
+    if (strncmp(module, "clock", 5) == 0)
+      convert_clock_format(f->valuestring, tf->fmt, sizeof(tf->fmt));
+    else
+      cfg_set(tf->fmt, sizeof(tf->fmt), f->valuestring);
+  }
+}
+
 static void cfg_alt(cJSON *m, const char *module) {
   cJSON *v = cJSON_GetObjectItemCaseSensitive(m, "format-alt");
   if (cJSON_IsString(v))
     set_alt(module, v->valuestring);
+  cfg_tooltip(m, module);
 }
 
 static MangoCustomModule *lookup_custom(const char *name) {
@@ -528,6 +556,7 @@ static void parse_module_configs(cJSON *root) {
                    cJSON_GetObjectItemCaseSensitive(m, "on-scroll-down")));
     set_action_interval("tags", m);
     set_action_smooth_threshold("tags", m);
+    cfg_tooltip(m, "tags");
   }
 
   m = cJSON_GetObjectItemCaseSensitive(root, "layout");
@@ -573,6 +602,7 @@ static void parse_module_configs(cJSON *root) {
   if (cJSON_IsObject(m)) {
     parse_target->tray_icon_size = cfg_int(m, "icon-size", parse_target->tray_icon_size);
     parse_target->tray_gap = cfg_int(m, "spacing", parse_target->tray_gap);
+    cfg_tooltip(m, "tray");
   }
 
   m = cJSON_GetObjectItemCaseSensitive(root, "cpu");
@@ -660,6 +690,7 @@ static void parse_module_configs(cJSON *root) {
       convert_clock_format(alt, conv, sizeof(conv));
       set_alt("clock", conv);
     }
+    cfg_tooltip(m, "clock");
     set_module_actions(m, "clock");
   }
 
@@ -677,6 +708,7 @@ static void parse_module_configs(cJSON *root) {
       convert_clock_format(alt, conv, sizeof(conv));
       set_alt("clock.date", conv);
     }
+    cfg_tooltip(m, "clock.date");
     set_module_actions(m, "clock.date");
   }
 
@@ -694,6 +726,7 @@ static void parse_module_configs(cJSON *root) {
       convert_clock_format(alt, conv, sizeof(conv));
       set_alt("clock", conv);
     }
+    cfg_tooltip(m, "clock");
     set_module_actions(m, "clock");
   }
 

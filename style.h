@@ -60,6 +60,10 @@ typedef struct {
     Style menuitem;
     Style menuitem_hover;
     int menu_font_size; // 0 = use default
+    // #tooltip font overrides (empty/0 = follow the global font)
+    int tooltip_font_size;
+    char tooltip_font_family[128];
+    char tooltip_font_weight[32];
     int menu_radius; // 0 = use default 10
     bool loaded;
 } StyleSheet;

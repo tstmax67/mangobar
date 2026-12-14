@@ -88,3 +88,28 @@ States can be combined: a connected wifi link matches both
 ## Full example
 
 See the bundled [`style.css.example`](https://github.com/mangowm/mangobar/blob/main/style.css.example).
+
+## Tooltips
+
+Tooltips are styled with `#tooltip`. Each property falls back to `#bar`, then to
+`*`, and then to the built-in defaults, so a tooltip with no rules of its own
+follows the bar style.
+
+Supported properties: `color`, `background` (alpha can be used),
+`border-color`, `border-radius` (`-1` gives a pill shape), `padding`,
+`padding-left`, `padding-right`, `font-family`, `font-size` and `font-weight`.
+Font settings not set in `#tooltip` follow the bar's global font.
+
+```css
+#tooltip {
+    background: #201b14;
+    color: #c3b695;
+    border-color: #8baa9b;
+    border-radius: 6px;
+    padding-left: 8px;
+    padding-right: 8px;
+    font-family: "JetBrains Mono";
+    font-weight: bold;
+    font-size: 12px;
+}
+```

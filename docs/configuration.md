@@ -181,3 +181,25 @@ Actions are configured through each module's `on-click` / `on-click-middle` /
 
 The special `activate` / `toggle` values are translated to the mangowm IPC
 commands `@view` and `@toggle` respectively.
+
+## Tooltips
+
+Hovering a module shows a tooltip right under it.
+Every module accepts these options:
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `tooltip-format` | string | Tooltip text; supports the module's own placeholders and `\n` for new lines |
+| `tooltip` | bool | Set to `false` to disable the tooltip for this module |
+
+`clock` / `clock#date` uses the same `{:%...}` syntax as `format`. `tags` adds
+`{tag}` and `{state}` (`active`, `occupied`, `empty`, `urgent`, `overview`),
+`title` adds `{appid}`, `tray` has `{id}`, and custom modules have `{text}`.
+
+Only `clock`, `window` and `network` show a built-in tooltip by default;
+all other modules only display it when `tooltip-format` is set.
+
+```jsonc
+"cpu": { "format": "{usage}%", "tooltip-format": "Load: {load}" },
+"battery": { "tooltip-format": "{status}, {percent}%" }
+```

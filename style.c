@@ -473,6 +473,7 @@ static int parse_linear_gradient(const StyleSheet *ss, const char *val,
 // Parse 1-2 ints: one value -> all sides; two -> vertical, horizontal
 static void parse_int_pair(const char *s, int *a, int *b) {
   *a = parse_int(s);
+  *b = *a; // also set when the string has no digits
   const char *p = s;
   while (*p && !isdigit((unsigned char)*p))
     p++;
@@ -764,6 +765,7 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
     if (*p == '{')
       p++;
     bool is_menu_rule = strstr(selector, "menu") != NULL;
+    bool is_tooltip_rule = strstr(selector, "#tooltip") != NULL;
 
     // Declaration block
     Style decl = {0};
@@ -801,7 +803,28 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       if (*p == ';')
         p++;
       if (prop[0]) {
-        if (is_menu_rule && strcmp(prop, "font-size") == 0)
+        if (is_tooltip_rule && strcmp(prop, "font-size") == 0)
+          ss->tooltip_font_size = parse_int(vp);
+        else if (is_tooltip_rule && (strcmp(prop, "font-family") == 0 ||
+                                     strcmp(prop, "font-weight") == 0)) {
+          // Parse with the shared code, keep the result for the tooltip only
+          // and restore the bar's global font.
+          char of[sizeof(ss->font_family)], ow[sizeof(ss->font_weight)];
+          bool os = ss->font_set;
+          memcpy(of, ss->font_family, sizeof(of));
+          memcpy(ow, ss->font_weight, sizeof(ow));
+          apply_decl(ss, &decl, prop, vp);
+          if (strcmp(prop, "font-family") == 0)
+            memcpy(ss->tooltip_font_family, ss->font_family,
+                   sizeof(ss->tooltip_font_family));
+          else
+            memcpy(ss->tooltip_font_weight, ss->font_weight,
+                   sizeof(ss->tooltip_font_weight));
+          memcpy(ss->font_family, of, sizeof(of));
+          memcpy(ss->font_weight, ow, sizeof(ow));
+          ss->font_set = os;
+        }
+        else if (is_menu_rule && strcmp(prop, "font-size") == 0)
           ss->menu_font_size = parse_int(vp);
         else
           apply_decl(ss, &decl, prop, vp);
