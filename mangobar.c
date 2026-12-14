@@ -954,17 +954,23 @@ static struct fcft_font *font_for_scale(int scale) {
     scale = 7;
   if (cache[scale] && cached_scale[scale] == scale)
     return cache[scale];
-  const char *sp = strstr(g_font_base, ":size=");
-  if (!sp || !g_font_base[0]) {
+  // Scale either ":size=" (points) or ":pixelsize=" (pixels)
+  const char *key = ":pixelsize=";
+  const char *sp = strstr(g_font_base, key);
+  if (!sp) {
+    key = ":size=";
+    sp = strstr(g_font_base, key);
+  }
+  if (!sp) {
     cache[scale] = font;
     cached_scale[scale] = scale;
     return font;
   }
-  int logical = atoi(sp + 6);
-  int px = logical > 0 ? logical * scale : 0;
+  char *rest;
+  double logical = strtod(sp + strlen(key), &rest);
   char buf[256];
-  snprintf(buf, sizeof(buf), "%.*s:size=%d", (int)(sp - g_font_base),
-           g_font_base, px);
+  snprintf(buf, sizeof(buf), "%.*s%s%g%s", (int)(sp - g_font_base), g_font_base,
+           key, logical > 0 ? logical * scale : 0, rest);
   struct fcft_font *f = fcft_from_name(1, (const char *[]){buf}, NULL);
   cache[scale] = f ? f : font;
   cached_scale[scale] = scale;

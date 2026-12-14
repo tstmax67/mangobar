@@ -48,7 +48,7 @@ typedef struct {
     int rule_count;
     // Global font settings (last font-* wins)
     char font_family[128];
-    int font_size; // 0 = unset
+    double font_size; // 0 = unset
     char font_weight[32]; // empty = unset
     bool font_set;
     // CSS variables (@define-color)

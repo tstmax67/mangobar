@@ -586,7 +586,7 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
       }
     }
   } else if (strcmp(prop, "font-size") == 0) {
-    ss->font_size = parse_int(val);
+    ss->font_size = atof(val);
     if (ss->font_size > 0)
       ss->font_set = true;
   } else if (strcmp(prop, "font-weight") == 0) {
@@ -1048,13 +1048,13 @@ const char *style_font_string(const StyleSheet *ss, const char *fallback) {
     return fallback;
   static char buf[256];
   const char *weight = ss->font_weight[0] ? ss->font_weight : "Regular";
-  int size = ss->font_size > 0 ? ss->font_size : 12;
+  double size = ss->font_size > 0 ? ss->font_size : 12;
   // fcft format: family:style=Name:weight=fc-weight:size=N
   // `style=` only matches a face literally named so (e.g. "Bold"), and is not
   // applied to fallback fonts (such as a Nerd Font symbols font with only a
   // Regular face). `weight=` is a real fontconfig weight, so fallback fonts
   // are matched by weight and fontconfig can synthesize bold for them.
-  snprintf(buf, sizeof(buf), "%s:style=%s:weight=%s:size=%d", ss->font_family,
+  snprintf(buf, sizeof(buf), "%s:style=%s:weight=%s:size=%g", ss->font_family,
            weight, css_weight_to_fc(weight), size);
   return buf;
 }
