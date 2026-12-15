@@ -226,8 +226,16 @@ static const char *find_var(const StyleSheet *ss, const char *name) {
   return NULL;
 }
 
+// True when `p` starts with the whole CSS keyword `kw` (case-insensitive).
+static int css_keyword(const char *p, const char *kw) {
+  size_t n = strlen(kw);
+  return strncasecmp(p, kw, n) == 0 && !isalnum((unsigned char)p[n]) &&
+         p[n] != '-' && p[n] != '_';
+}
+
 // Resolve a color value to hex:
-// supports #hex, @var, linear-gradient(...) (first color), none (transparent)
+// supports #hex, @var, mix()/shade(), linear-gradient(...) (first color),
+// transparent / none (fully transparent)
 static int parse_color_token(const StyleSheet *ss, const char *tok,
                              uint32_t *out, int depth);
 static int resolve_color_value(const StyleSheet *ss, const char *val,
@@ -235,7 +243,7 @@ static int resolve_color_value(const StyleSheet *ss, const char *val,
   const char *p = val;
   while (*p && isspace((unsigned char)*p))
     p++;
-  if (strncmp(p, "none", 4) == 0) {
+  if (css_keyword(p, "none") || css_keyword(p, "transparent")) {
     snprintf(out, outsz, "#00000000");
     return 1;
   }
@@ -262,9 +270,18 @@ static int resolve_color_value(const StyleSheet *ss, const char *val,
       }
     name[n] = '\0';
     const char *v = find_var(ss, name);
-    if (v)
-      snprintf(out, outsz, "%s", v);
-    return v ? 1 : 0;
+    if (!v)
+      return 0;
+    // A variable may hold a keyword (transparent) or mix()/shade() too.
+    while (*v && isspace((unsigned char)*v))
+      v++;
+    uint32_t vc;
+    if (*v != '#' && parse_color_token(ss, v, &vc, 1)) {
+      snprintf(out, outsz, "#%08x", vc);
+      return 1;
+    }
+    snprintf(out, outsz, "%s", v);
+    return 1;
   }
   // Find first #hex or @var inside parentheses
   while (*p) {
@@ -464,8 +481,7 @@ static int parse_color_token(const StyleSheet *ss, const char *tok,
     buf[n] = '\0';
     return parse_hex_color(buf, out);
   }
-  if (strncmp(tok, "transparent", 11) == 0 ||
-      strncmp(tok, "none", 4) == 0) {
+  if (css_keyword(tok, "transparent") || css_keyword(tok, "none")) {
     *out = 0;
     return 1;
   }
@@ -902,6 +918,11 @@ static bool apply_border_decl(const StyleSheet *ss, Style *st,
   return false; // border-radius etc.
 }
 
+// font-weight is per module. Only rules that target the whole bar (`*`,
+// `#bar`) also set the global weight (the default for every module); the
+// parser sets this before each declaration block.
+static bool s_font_weight_global = true;
+
 static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
                        const char *val) {
   uint32_t c;
@@ -951,6 +972,15 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
     else
       st->text_align = 0;
     st->text_align_set = st->text_align != 0;
+  } else if (strcmp(prop, "width") == 0) {
+    // Fixed outer width (border-box: padding, border and margins are inside
+    // it, so a border never changes the size). `auto` / 0 clears it. It wins
+    // over min-width / max-width wherever it is set.
+    int w = parse_int(val);
+    if (w < 0)
+      w = 0;
+    st->width = w;
+    st->width_set = true;
   } else if (strcmp(prop, "max-width") == 0) {
     st->max_width = parse_int(val);
     st->max_width_set = true;
@@ -1021,9 +1051,13 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
       ss->font_set = true;
   } else if (strcmp(prop, "font-weight") == 0) {
     if (val[0]) {
-      strncpy(ss->font_weight, val, sizeof(ss->font_weight) - 1);
-      ss->font_weight[sizeof(ss->font_weight) - 1] = '\0';
-      ss->font_set = true;
+      snprintf(st->font_weight, sizeof(st->font_weight), "%s", val);
+      st->font_weight_set = true;
+      if (s_font_weight_global) {
+        strncpy(ss->font_weight, val, sizeof(ss->font_weight) - 1);
+        ss->font_weight[sizeof(ss->font_weight) - 1] = '\0';
+        ss->font_set = true;
+      }
     }
   }
   // Ignore: font shorthand, opacity, etc.
@@ -1153,6 +1187,26 @@ static void parse_selector(const char *sel, char *module, size_t msz,
   }
 }
 
+// True when any selector of the list is `*` or `#bar`, i.e. addresses the whole
+// bar rather than one module. Used to scope the global font-weight.
+static bool selector_targets_whole_bar(const char *sel) {
+  const char *p = sel;
+  while (*p) {
+    while (*p && (isspace((unsigned char)*p) || *p == ','))
+      p++;
+    const char *s = p;
+    while (*p && *p != ',')
+      p++;
+    const char *e = p;
+    while (e > s && isspace((unsigned char)e[-1]))
+      e--;
+    size_t n = (size_t)(e - s);
+    if ((n == 1 && *s == '*') || (n == 4 && strncmp(s, "#bar", 4) == 0))
+      return true;
+  }
+  return false;
+}
+
 // Read one "prop: value" from a block; false at the closing brace or EOF.
 static bool next_decl(const char **pp, char *prop, size_t psz, char *val,
                       size_t vsz, char **vp) {
@@ -1204,6 +1258,7 @@ static void add_frame(Keyframes *kf, double offset, const Style *decl) {
 
 // *pp points just past "@keyframes".
 static void parse_keyframes(StyleSheet *ss, const char **pp) {
+  s_font_weight_global = false;
   const char *p = *pp;
   skip_ws_comments(&p);
   Keyframes kf = {0};
@@ -1331,6 +1386,7 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       p++;
     bool is_menu_rule = strstr(selector, "menu") != NULL;
     bool is_tooltip_rule = strstr(selector, "#tooltip") != NULL;
+    s_font_weight_global = selector_targets_whole_bar(selector);
 
     // Declaration block
     Style decl = {0};
@@ -1356,13 +1412,16 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
           if (strcmp(prop, "font-family") == 0)
             snprintf(tff, sizeof(tff), "%s", ss->font_family);
           else
-            snprintf(tfw, sizeof(tfw), "%s", ss->font_weight);
+            snprintf(tfw, sizeof(tfw), "%s", decl.font_weight);
           memcpy(ss->font_family, of, sizeof(of));
           memcpy(ss->font_weight, ow, sizeof(ow));
           ss->font_set = os;
         }
         else if (is_menu_rule && strcmp(prop, "font-size") == 0)
           ss->menu_font_size = parse_int(vp);
+        else if (is_menu_rule && strcmp(prop, "font-weight") == 0)
+          snprintf(ss->menu_font_weight, sizeof(ss->menu_font_weight), "%s",
+                   vp);
         else
           apply_decl(ss, &decl, prop, vp);
       }
@@ -1522,6 +1581,8 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->min_width = s->min_width;
   if (s->max_width_set)
     dst->max_width = s->max_width;
+  if (s->width_set)
+    dst->width = s->width;
   if (s->text_align_set)
     dst->text_align = s->text_align;
   if (s->transition_set)
@@ -1530,6 +1591,10 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->animation = s->animation;
   dst->transition_set |= s->transition_set;
   dst->animation_set |= s->animation_set;
+  if (s->font_weight_set) {
+    memcpy(dst->font_weight, s->font_weight, sizeof(dst->font_weight));
+    dst->font_weight_set = true;
+  }
   dst->color_set |= s->color_set;
   dst->background_set |= s->background_set;
   dst->border_color_set |= s->border_color_set;
@@ -1541,6 +1606,7 @@ static void apply_rule(Style *dst, const StyleRule *r) {
   dst->radius_set |= s->radius_set;
   dst->min_width_set |= s->min_width_set;
   dst->max_width_set |= s->max_width_set;
+  dst->width_set |= s->width_set;
   dst->text_align_set |= s->text_align_set;
 }
 
@@ -1681,6 +1747,29 @@ const char *style_font_string(const StyleSheet *ss, const char *fallback) {
   snprintf(buf, sizeof(buf), "%s:style=%s:weight=%s:size=%g", ss->font_family,
            weight, css_weight_to_fc(weight), size);
   return buf;
+}
+
+void style_font_with_weight(const char *base, const char *weight, char *out,
+                            size_t outsz) {
+  if (!outsz)
+    return;
+  const char *colon = strchr(base, ':');
+  size_t famlen = colon ? (size_t)(colon - base) : strlen(base);
+  const char *fc = css_weight_to_fc(weight);
+  const char *style = strcmp(fc, "regular") == 0 ? "Regular" : weight;
+  int n = snprintf(out, outsz, "%.*s:style=%s:weight=%s", (int)famlen, base,
+                   style, fc);
+  // Keep every other token (size=, pixelsize=, ...), drop the old style/weight.
+  const char *p = colon;
+  while (p && *p == ':') {
+    p++;
+    const char *e = strchr(p, ':');
+    size_t len = e ? (size_t)(e - p) : strlen(p);
+    if (len && strncmp(p, "style=", 6) && strncmp(p, "weight=", 7) && n >= 0 &&
+        (size_t)n < outsz)
+      n += snprintf(out + n, outsz - (size_t)n, ":%.*s", (int)len, p);
+    p = e;
+  }
 }
 
 int style_find_default_path(char *out, size_t outsz) {

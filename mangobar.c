@@ -346,6 +346,7 @@ typedef struct {
   ModuleStyle st_tags[5];
   ModuleStyle st_tags_hover_scratch;
   Style st_tag_hover_css;
+  Style st_tag_state_hover_css[5]; // "#tags.<state>:hover", per st_tags index
   ModuleStyle st_layout, st_title, st_clock, st_clock_date, st_cpu, st_mem;
   ModuleStyle st_network, st_network_connected, st_network_wifi;
   ModuleStyle st_network_ethernet, st_network_disconnected;
@@ -369,7 +370,6 @@ static MangoConfigSet g_config_set;
 static ProfileRuntime *g_runtimes; // one per profile, indexed by pointer diff
 
 // ---------- Format helpers ----------
-static uint32_t text_metrics(const char *text, int32_t *min_x, int32_t *max_x);
 
 #define LENGTH(x) (sizeof(x) / sizeof((x)[0]))
 
@@ -1026,15 +1026,12 @@ static uint32_t text_metrics_font(const struct fcft_font *f, const char *text,
   return mn == INT32_MAX ? 0 : (uint32_t)(mx - mn);
 }
 
-static uint32_t text_metrics(const char *text, int32_t *min_x, int32_t *max_x) {
-  return text_metrics_font(font, text, min_x, max_x);
-}
-
 static struct fcft_font *font_cache[8];
 static int font_cache_scale[8];
 
 // Drop every scale-adjusted font (hot reload swaps the base font). Fonts
 // aliasing `font` are left alone; the caller owns that one.
+static void wfont_cache_reset(void);
 static void font_cache_reset(void) {
   for (int i = 0; i < 8; i++) {
     if (font_cache[i] && font_cache[i] != font)
@@ -1042,6 +1039,7 @@ static void font_cache_reset(void) {
     font_cache[i] = NULL;
     font_cache_scale[i] = 0;
   }
+  wfont_cache_reset();
 }
 
 // Create or fetch a font sized for `scale` (HiDPI rendering).
@@ -1077,23 +1075,105 @@ static struct fcft_font *font_for_scale(int scale) {
   return cache[scale];
 }
 
+// ---------- Per-module font weight ----------
+// A module's `font-weight` picks a variant of the bar font (same family and
+// size, other weight). Variants are cached by weight + scale.
+#define WFONT_MAX 16
+static struct {
+  char weight[24];
+  int scale;
+  struct fcft_font *f;
+} wfont_cache[WFONT_MAX];
+
+static void wfont_cache_reset(void) {
+  for (int i = 0; i < WFONT_MAX; i++) {
+    if (wfont_cache[i].f && wfont_cache[i].f != font)
+      fcft_destroy(wfont_cache[i].f);
+    memset(&wfont_cache[i], 0, sizeof(wfont_cache[i]));
+  }
+}
+
+static bool weight_is_regular(const char *w) {
+  return !w || !*w || !strcasecmp(w, "normal") || !strcasecmp(w, "regular") ||
+         !strcmp(w, "400");
+}
+
+// Font for a module weight at `scale`, or NULL when the default bar font
+// (global weight) should be used.
+static struct fcft_font *font_for_weight(const char *weight, int scale) {
+  if (!weight || !*weight)
+    return NULL;
+  const char *gw = g_style_sheet.font_weight;
+  if (!strcasecmp(weight, gw) || (weight_is_regular(weight) &&
+                                  weight_is_regular(gw)))
+    return NULL;
+  if (scale < 1)
+    scale = 1;
+  int free_slot = -1;
+  for (int i = 0; i < WFONT_MAX; i++) {
+    if (!wfont_cache[i].f) {
+      if (free_slot < 0)
+        free_slot = i;
+      continue;
+    }
+    if (wfont_cache[i].scale == scale && !strcmp(wfont_cache[i].weight, weight))
+      return wfont_cache[i].f == font ? NULL : wfont_cache[i].f;
+  }
+  if (free_slot < 0)
+    return NULL;
+  char name[256];
+  style_font_with_weight(g_font_base, weight, name, sizeof(name));
+  if (scale > 1) {
+    const char *key = ":pixelsize=";
+    const char *sp = strstr(name, key);
+    if (!sp) {
+      key = ":size=";
+      sp = strstr(name, key);
+    }
+    if (sp) {
+      char *rest;
+      double logical = strtod(sp + strlen(key), &rest);
+      char scaled[256];
+      snprintf(scaled, sizeof(scaled), "%.*s%s%g%s", (int)(sp - name), name,
+               key, logical > 0 ? logical * scale : 0, rest);
+      snprintf(name, sizeof(name), "%s", scaled);
+    }
+  }
+  struct fcft_font *f = fcft_from_name(1, (const char *[]){name}, NULL);
+  snprintf(wfont_cache[free_slot].weight, sizeof(wfont_cache[free_slot].weight),
+           "%s", weight);
+  wfont_cache[free_slot].scale = scale;
+  wfont_cache[free_slot].f = f ? f : font; // failed: fall back to the bar font
+  return f;
+}
+
+// Text width using the module's own weight (`weight` may be NULL / "").
+static uint32_t text_metrics_w(const char *weight, const char *text,
+                               int32_t *min_x, int32_t *max_x) {
+  struct fcft_font *f = font_for_weight(weight, 1);
+  return text_metrics_font(f ? f : font, text, min_x, max_x);
+}
+
 // Slight extra glyph thickness for all text and icons, to approximate the
 // heavier look of Pango/Cairo rendering (fcft draws a bit thinner). The glyph
 // coverage is re-composited shifted by 1px right and 1px down at low opacity,
 // i.e. a fractional stroke increase. 0 disables; 0xFFFF is a full 1px smear.
 #ifndef MANGOBAR_GLYPH_THICKEN
-#define MANGOBAR_GLYPH_THICKEN 0x9900
+#define MANGOBAR_GLYPH_THICKEN 0x7000
 #endif
 
 static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
                           pixman_image_t *fg, pixman_image_t *fg_mask,
                           pixman_image_t *bg, pixman_color_t *fg_color,
                           pixman_color_t *bg_color, uint32_t max_x,
-                          uint32_t buf_h) {
+                          uint32_t buf_h, const char *weight) {
   if (!text || !*text || x >= max_x)
     return x;
   uint32_t scale = g_draw_scale > 0 ? g_draw_scale : 1;
   struct fcft_font *df = g_draw_font ? g_draw_font : font;
+  struct fcft_font *wf = font_for_weight(weight, (int)scale);
+  if (wf)
+    df = wf;
   uint32_t dx = x * scale;
   uint32_t dy = y * scale;
   uint32_t dmax = max_x * scale;
@@ -1195,6 +1275,28 @@ static int module_radius(const ModuleStyle *st, uint32_t h) {
   return r;
 }
 
+// With a fixed `width` the border sits outside it: the box grows by the left
+// and right border widths, and the text is inset by border + padding, so the
+// space left for content is always width - padding - margins. Without
+// `width` nothing changes (borders are painted over the padding).
+static inline int module_border_l(const ModuleStyle *st) {
+  return st->width > 0 ? st->border_w[3] : 0;
+}
+static inline int module_border_r(const ModuleStyle *st) {
+  return st->width > 0 ? st->border_w[1] : 0;
+}
+static inline int module_inset_l(const ModuleStyle *st) {
+  return st->pad_l + module_border_l(st);
+}
+static inline int module_inset_r(const ModuleStyle *st) {
+  return st->pad_r + module_border_r(st);
+}
+// Outer box (margins included) for a fixed width, 0 when `width` is unset.
+static inline int module_fixed_outer(const ModuleStyle *st) {
+  return st->width > 0 ? st->width + module_border_l(st) + module_border_r(st)
+                       : 0;
+}
+
 static EntryGeom layout_module(Bar *bar, const char *module, int tag,
                                const char *text, const ModuleStyle *st,
                                uint32_t x, uint32_t buf_h, uint32_t group_max) {
@@ -1202,10 +1304,15 @@ static EntryGeom layout_module(Bar *bar, const char *module, int tag,
   if (!text || !*text)
     return g;
   int32_t mn = 0, mx = 0;
-  uint32_t tw = text_metrics(text, &mn, &mx);
+  uint32_t tw = text_metrics_w(st->font_weight, text, &mn, &mx);
   uint32_t body = tw + st->pad_l + st->pad_r;
   uint32_t mw = body + st->margin_l + st->margin_r;
-  if ((int)mw < st->min_width) {
+  if (st->width > 0) {
+    // Fixed width: `width` (margins included) plus the border on each side.
+    mw = (uint32_t)module_fixed_outer(st);
+    int inner = (int)mw - st->margin_l - st->margin_r;
+    body = inner > 0 ? (uint32_t)inner : 0;
+  } else if ((int)mw < st->min_width) {
     mw = (uint32_t)st->min_width;
     body = mw - st->margin_l - st->margin_r;
   }
@@ -1230,7 +1337,7 @@ static void paint_module(Bar *bar, const char *module, int tag,
   if (!text || !*text)
     return;
   int32_t mn = 0, mx = 0;
-  uint32_t tw = text_metrics(text, &mn, &mx);
+  uint32_t tw = text_metrics_w(st->font_weight, text, &mn, &mx);
   uint32_t x1 = g->x1;
   uint32_t x2 = g->x2;
   uint32_t max_x = g->x2;
@@ -1281,18 +1388,19 @@ static void paint_module(Bar *bar, const char *module, int tag,
           &(pixman_box32_t){.x1 = x1 * s, .x2 = x2 * s, .y1 = g_rt->bar_top * s,
                             .y2 = (g_rt->bar_top + buf_h) * s});
     }
-    uint32_t text_x = x1 + st->pad_l;
+    uint32_t il = (uint32_t)module_inset_l(st);
+    uint32_t ir = (uint32_t)module_inset_r(st);
+    uint32_t text_x = x1 + il;
     int align = st->text_align ? st->text_align : (st->center ? 2 : 1);
     if (align != 1) {
       uint32_t body_w = x2 - x1;
-      uint32_t inner = body_w > st->pad_l + st->pad_r
-                           ? body_w - st->pad_l - st->pad_r
-                           : 0;
+      uint32_t inner = body_w > il + ir ? body_w - il - ir : 0;
       if (tw < inner)
-        text_x = x1 + st->pad_l +
+        text_x = x1 + il +
                  (align == 2 ? (inner - tw) / 2 : (inner - tw));
     }
-    draw_text(text, text_x, y, fg, fg_mask, NULL, &st->fg, NULL, max_x, buf_h);
+    draw_text(text, text_x, y, fg, fg_mask, NULL, &st->fg, NULL, max_x, buf_h,
+              st->font_weight);
   }
 }
 
@@ -1437,6 +1545,9 @@ typedef struct {
   bool is_tray;
   uint32_t width;
   int tray_icon_size;
+  // State names that apply to this entry (e.g. "disconnected"), so that
+  // "#module.state:hover" rules can be overlaid while it is hovered.
+  const char *hover_states[3];
 } ModuleEntry;
 
 typedef struct {
@@ -1454,13 +1565,14 @@ static int module_max_length(const char *module) {
 
 // Truncate text so its rendered width (with "...") is at most max_px.
 static void truncate_text_to_width(char *dest, const char *src,
-                                   size_t dest_size, uint32_t max_px) {
+                                   size_t dest_size, uint32_t max_px,
+                                   const char *weight) {
   char tmp[256];
   int maxc = 256;
   while (maxc > 0) {
     truncate_utf8_string(tmp, src, sizeof(tmp), maxc);
     int32_t mn, mx;
-    uint32_t tw = text_metrics(tmp, &mn, &mx);
+    uint32_t tw = text_metrics_w(weight, tmp, &mn, &mx);
     if (tw <= max_px || maxc <= 1) {
       snprintf(dest, dest_size, "%s", tmp);
       return;
@@ -1496,7 +1608,8 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                         .tag = -1};
     int ml = module_max_length(me->module);
     if (ml > 0)
-      truncate_text_to_width((char *)me->text, me->text, 256, (uint32_t)ml);
+      truncate_text_to_width((char *)me->text, me->text, 256, (uint32_t)ml,
+                             me->st->font_weight);
     return n;
   }
 
@@ -1540,17 +1653,22 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
             !(bar->atags & (1 << i)) && !(g_cfg.pinned_tags & (1 << i)))
           continue;
         ModuleStyle *st;
+        int si; // index into st_tags / st_tag_state_hover_css
         if (bar->urg & (1 << i))
-          st = &g_rt->st_tags[2];
+          si = 2;
         else if (bar->mtags & (1 << i))
-          st = &g_rt->st_tags[0];
+          si = 0;
         else if (bar->ctags & (1 << i))
-          st = &g_rt->st_tags[1];
+          si = 1;
         else
-          st = &g_rt->st_tags[3];
+          si = 3;
+        st = &g_rt->st_tags[si];
         if (bar->hover_tag == i) {
           g_rt->st_tags_hover_scratch = *st;
           apply_css_resolved(&g_rt->st_tags_hover_scratch, g_rt->st_tag_hover_css);
+          // "#tags.active:hover" etc. refine the plain "#tags:hover"
+          apply_css_resolved(&g_rt->st_tags_hover_scratch,
+                             g_rt->st_tag_state_hover_css[si]);
           st = &g_rt->st_tags_hover_scratch;
         }
         ents[n++] = (ModuleEntry){.text = g_cfg.tag_names[i], .st = st,
@@ -1640,7 +1758,8 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     strftime(dst, 256, module_fmt("clock.date", g_cfg.clock_date_format, bar),
              tm);
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_clock_date,
-                              .module = "clock.date", .tag = -1};
+                              .module = "clock.date", .tag = -1,
+                              .hover_states = {"date"}};
     break;
   case M_KEYMODE:
     dst = texts[(*text_n)++];
@@ -1710,7 +1829,8 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
       else
         nst = &g_rt->st_network_connected;
       ents[n++] = (ModuleEntry){.text = dst, .st = nst, .module = "network",
-                                .tag = -1};
+                                .tag = -1,
+                                .hover_states = {status, type[0] ? type : NULL}};
     }
     break;
   case M_HIDE_CLIENTS:
@@ -1756,13 +1876,13 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     int ml = module_max_length(ents[i].module);
     if (ml > 0)
       truncate_text_to_width((char *)ents[i].text, ents[i].text, 256,
-                             (uint32_t)ml);
+                             (uint32_t)ml, ents[i].st->font_weight);
   }
   return n;
 }
 
 static void fit_text_width(const char *text, char *out, size_t outsz,
-                           uint32_t avail, uint32_t extra);
+                           uint32_t avail, uint32_t extra, const char *weight);
 
 static int build_module_entries(Bar *bar, const int *order, int count,
                                 ModuleEntry *ents, int max,
@@ -1783,9 +1903,19 @@ static int build_module_entries(Bar *bar, const int *order, int count,
             strcmp(e->module, bar->hover_module) != 0 ||
             strcmp(e->module, "tags") == 0)
           continue;
-        Style hs = style_resolve_state_only(&g_style_sheet, e->module, "hover");
+        // The date entry is "clock.date" but styled by #clock / #clock.date.
+        const char *hmod =
+            strcmp(e->module, "clock.date") == 0 ? "clock" : e->module;
+        Style hs = style_resolve_state_only(&g_style_sheet, hmod, "hover");
         hover_st = *e->st;
         apply_css_resolved(&hover_st, hs);
+        // "#module.state:hover" (e.g. #network.disconnected:hover) refines it
+        for (int k = 0; k < 3 && e->hover_states[k]; k++) {
+          char sn[64];
+          snprintf(sn, sizeof(sn), "%s:hover", e->hover_states[k]);
+          apply_css_resolved(&hover_st, style_resolve_state_only(
+                                            &g_style_sheet, hmod, sn));
+        }
         e->st = &hover_st;
       }
     }
@@ -1793,13 +1923,19 @@ static int build_module_entries(Bar *bar, const int *order, int count,
     // margins) fits. Uses a spare text slot, so shared strings stay intact.
     for (int j = first; j < n; j++) {
       ModuleEntry *e = &ents[j];
-      if (e->is_tray || !e->st || e->st->max_width <= 0 || !e->text ||
-          !*e->text || *text_n >= MAX_MODULE_ENTRIES)
+      if (e->is_tray || !e->st || !e->text || !*e->text ||
+          *text_n >= MAX_MODULE_ENTRIES)
         continue;
-      uint32_t extra = e->st->pad_l + e->st->pad_r + e->st->margin_l +
-                       e->st->margin_r;
+      // A fixed width wins over max-width and keeps text clear of borders.
+      int limit = e->st->width > 0 ? module_fixed_outer(e->st)
+                                   : e->st->max_width;
+      if (limit <= 0)
+        continue;
+      uint32_t extra = module_inset_l(e->st) + module_inset_r(e->st) +
+                       e->st->margin_l + e->st->margin_r;
       char *dst = texts[(*text_n)++];
-      fit_text_width(e->text, dst, 256, (uint32_t)e->st->max_width, extra);
+      fit_text_width(e->text, dst, 256, (uint32_t)limit, extra,
+                     e->st->font_weight);
       e->text = dst;
     }
   }
@@ -1810,13 +1946,13 @@ static int build_module_entries(Bar *bar, const int *order, int count,
 // `extra` is the module's horizontal padding + margins: the text plus that
 // amount must fit inside `avail` so the whole module box stays within bounds.
 static void fit_text_width(const char *text, char *out, size_t outsz,
-                           uint32_t avail, uint32_t extra) {
+                           uint32_t avail, uint32_t extra, const char *weight) {
   char tmp[256];
   int maxc = 256;
   while (maxc > 0) {
     truncate_utf8_string(tmp, text, sizeof(tmp), maxc);
     int32_t mn, mx;
-    uint32_t tw = text_metrics(tmp, &mn, &mx);
+    uint32_t tw = text_metrics_w(weight, tmp, &mn, &mx);
     if (tw + extra <= avail || maxc <= 1) {
       snprintf(out, outsz, "%s", tmp);
       return;
@@ -1835,9 +1971,11 @@ static uint32_t module_entry_width(const ModuleEntry *e) {
   if (!e->text || !*e->text)
     return 0;
   int32_t mn, mx;
-  uint32_t tw = text_metrics(e->text, &mn, &mx);
+  uint32_t tw = text_metrics_w(e->st->font_weight, e->text, &mn, &mx);
   uint32_t body = tw + e->st->pad_l + e->st->pad_r;
   uint32_t mw = body + e->st->margin_l + e->st->margin_r;
+  if (e->st->width > 0)
+    return (uint32_t)module_fixed_outer(e->st);
   if ((int)mw < e->st->min_width)
     mw = (uint32_t)e->st->min_width;
   return mw;
@@ -1957,6 +2095,7 @@ static uint64_t style_sig(const ModuleStyle *st) {
                       (uint64_t)(uint32_t)st->min_width);
   h = hash_mix(h, (uint64_t)(uint32_t)st->max_width |
                       ((uint64_t)(uint32_t)st->text_align << 32));
+  h = hash_mix(h, (uint64_t)(uint32_t)st->width);
   for (int i = 0; i < 4; i++) {
     h = hash_mix(h, (uint64_t)(uint32_t)st->border_w[i] |
                         ((uint64_t)((st->border_c_set >> i) & 1) << 32));
@@ -1965,6 +2104,8 @@ static uint64_t style_sig(const ModuleStyle *st) {
                         ((uint64_t)st->border_c[i].blue << 16) |
                         st->border_c[i].alpha);
   }
+  for (const char *c = st->font_weight; *c; c++)
+    h = hash_mix(h, (uint64_t)(unsigned char)*c);
   return h;
 }
 
@@ -2398,7 +2539,8 @@ static void draw_bar(Bar *bar) {
       int tml = module_max_length("title");
       if (tml > 0 && avail > (uint32_t)tml + extra)
         avail = (uint32_t)tml + extra;
-      fit_text_width(text, fit_left[i], sizeof(fit_left[i]), avail, extra);
+      fit_text_width(text, fit_left[i], sizeof(fit_left[i]), avail, extra,
+                     scratch[i].st->font_weight);
       text = fit_left[i];
     }
     ModuleEntry me = scratch[i];
@@ -2468,7 +2610,8 @@ static void draw_bar(Bar *bar) {
         int tml = module_max_length("title");
         if (tml > 0 && ta > (uint32_t)tml + extra)
           ta = (uint32_t)tml + extra;
-        fit_text_width(text, fit_center[i], sizeof(fit_center[i]), ta, extra);
+        fit_text_width(text, fit_center[i], sizeof(fit_center[i]), ta, extra,
+                       center_ents[i].st->font_weight);
         text = fit_center[i];
       }
       ModuleEntry me = center_ents[i];
@@ -3618,6 +3761,8 @@ static PangoFontDescription *build_menu_font(void) {
   } else if (g_style_sheet.menu_font_size > 0)
     size = g_style_sheet.menu_font_size;
   const char *wt = g_style_sheet.font_weight;
+  if (g_tip_font == 0 && g_style_sheet.menu_font_weight[0])
+    wt = g_style_sheet.menu_font_weight; // `menu { font-weight }`
   if (g_tip_font != 0 && g_tip_wt[0]) {
     wt = g_tip_wt; // explicit #tooltip weight wins
     bold = false;
@@ -3695,6 +3840,8 @@ static int menu_indicator_gap(const MangobarMenuNode *n) {
   return 0;
 }
 
+static double argb_alpha(uint32_t c) { return (c & 0xff) / 255.0; }
+
 static void argb_to_rgb(uint32_t c, double *r, double *g, double *b) {
   // Colors are stored as 0xRRGGBBAA (see hex_to_pixman)
   *r = ((c >> 24) & 0xff) / 255.0;
@@ -3733,16 +3880,19 @@ static void draw_menu_popup(void) {
   double bg_r, bg_g, bg_b, bd_r, bd_g, bd_b;
   double it_r, it_g, it_b, hov_r, hov_g, hov_b;
   double hovbg_r, hovbg_g, hovbg_b;
-  if (g_style_sheet.menu.background_set)
+  double bg_a = 1, bd_a = 1, hovbg_a = 1; // alpha: `transparent` works
+  if (g_style_sheet.menu.background_set) {
     argb_to_rgb(g_style_sheet.menu.background, &bg_r, &bg_g, &bg_b);
-  else {
+    bg_a = argb_alpha(g_style_sheet.menu.background);
+  } else {
     bg_r = 0.125;
     bg_g = 0.106;
     bg_b = 0.078;
   }
-  if (g_style_sheet.menu.border_color_set)
+  if (g_style_sheet.menu.border_color_set) {
     argb_to_rgb(g_style_sheet.menu.border_color, &bd_r, &bd_g, &bd_b);
-  else {
+    bd_a = argb_alpha(g_style_sheet.menu.border_color);
+  } else {
     bd_r = 0.27;
     bd_g = 0.27;
     bd_b = 0.27;
@@ -3761,21 +3911,22 @@ static void draw_menu_popup(void) {
     hov_g = it_g;
     hov_b = it_b;
   }
-  if (g_style_sheet.menuitem_hover.background_set)
+  if (g_style_sheet.menuitem_hover.background_set) {
     argb_to_rgb(g_style_sheet.menuitem_hover.background, &hovbg_r, &hovbg_g,
                 &hovbg_b);
-  else {
+    hovbg_a = argb_alpha(g_style_sheet.menuitem_hover.background);
+  } else {
     hovbg_r = 0.23;
     hovbg_g = 0.17;
     hovbg_b = 0.16;
   }
   // Background (rounded)
   cairo_rounded_rect(cr, 0, 0, popup.width, popup.height, rad);
-  cairo_set_source_rgb(cr, bg_r, bg_g, bg_b);
+  cairo_set_source_rgba(cr, bg_r, bg_g, bg_b, bg_a);
   cairo_fill(cr);
   // Border (rounded stroke)
   cairo_rounded_rect(cr, 0.5, 0.5, popup.width - 1, popup.height - 1, rad);
-  cairo_set_source_rgb(cr, bd_r, bd_g, bd_b);
+  cairo_set_source_rgba(cr, bd_r, bd_g, bd_b, bd_a);
   cairo_set_line_width(cr, 1.0);
   cairo_stroke(cr);
 
@@ -3787,7 +3938,7 @@ static void draw_menu_popup(void) {
     bool hov = popup.hover == 0;
     if (hov) {
       cairo_rounded_rect(cr, 1, y, popup.width - 2, popup.item_h, rad - 2);
-      cairo_set_source_rgb(cr, hovbg_r, hovbg_g, hovbg_b);
+      cairo_set_source_rgba(cr, hovbg_r, hovbg_g, hovbg_b, hovbg_a);
       cairo_fill(cr);
     }
     menu_draw_text(cr, "← 返回", MENU_PAD_H, y + 2, hov ? hov_r : it_r,
@@ -3800,7 +3951,7 @@ static void draw_menu_popup(void) {
     bool hov = popup.hover == row;
     if (hov) {
       cairo_rounded_rect(cr, 1, y, popup.width - 2, popup.item_h, rad - 2);
-      cairo_set_source_rgb(cr, hovbg_r, hovbg_g, hovbg_b);
+      cairo_set_source_rgba(cr, hovbg_r, hovbg_g, hovbg_b, hovbg_a);
       cairo_fill(cr);
     }
     const char *label = n->label ? n->label : "";
@@ -3991,16 +4142,19 @@ static void draw_submenu(void) {
   double rad = g_style_sheet.menu_radius > 0 ? g_style_sheet.menu_radius : 10;
   double bg_r, bg_g, bg_b, bd_r, bd_g, bd_b;
   double it_r, it_g, it_b, hov_r, hov_g, hov_b, hovbg_r, hovbg_g, hovbg_b;
-  if (g_style_sheet.menu.background_set)
+  double bg_a = 1, bd_a = 1, hovbg_a = 1; // alpha: `transparent` works
+  if (g_style_sheet.menu.background_set) {
     argb_to_rgb(g_style_sheet.menu.background, &bg_r, &bg_g, &bg_b);
-  else {
+    bg_a = argb_alpha(g_style_sheet.menu.background);
+  } else {
     bg_r = 0.125;
     bg_g = 0.106;
     bg_b = 0.078;
   }
-  if (g_style_sheet.menu.border_color_set)
+  if (g_style_sheet.menu.border_color_set) {
     argb_to_rgb(g_style_sheet.menu.border_color, &bd_r, &bd_g, &bd_b);
-  else {
+    bd_a = argb_alpha(g_style_sheet.menu.border_color);
+  } else {
     bd_r = 0.27;
     bd_g = 0.27;
     bd_b = 0.27;
@@ -4019,21 +4173,22 @@ static void draw_submenu(void) {
     hov_g = it_g;
     hov_b = it_b;
   }
-  if (g_style_sheet.menuitem_hover.background_set)
+  if (g_style_sheet.menuitem_hover.background_set) {
     argb_to_rgb(g_style_sheet.menuitem_hover.background, &hovbg_r, &hovbg_g,
                 &hovbg_b);
-  else {
+    hovbg_a = argb_alpha(g_style_sheet.menuitem_hover.background);
+  } else {
     hovbg_r = 0.23;
     hovbg_g = 0.17;
     hovbg_b = 0.16;
   }
 
   cairo_rounded_rect(cr, 0, 0, popup.sub_width, popup.sub_height, rad);
-  cairo_set_source_rgb(cr, bg_r, bg_g, bg_b);
+  cairo_set_source_rgba(cr, bg_r, bg_g, bg_b, bg_a);
   cairo_fill(cr);
   cairo_rounded_rect(cr, 0.5, 0.5, popup.sub_width - 1, popup.sub_height - 1,
                      rad);
-  cairo_set_source_rgb(cr, bd_r, bd_g, bd_b);
+  cairo_set_source_rgba(cr, bd_r, bd_g, bd_b, bd_a);
   cairo_set_line_width(cr, 1.0);
   cairo_stroke(cr);
 
@@ -4044,7 +4199,7 @@ static void draw_submenu(void) {
     bool hov = popup.sub_hover == i;
     if (hov) {
       cairo_rounded_rect(cr, 1, y, popup.sub_width - 2, popup.item_h, rad - 2);
-      cairo_set_source_rgb(cr, hovbg_r, hovbg_g, hovbg_b);
+      cairo_set_source_rgba(cr, hovbg_r, hovbg_g, hovbg_b, hovbg_a);
       cairo_fill(cr);
     }
     const char *label = n ? n->label : "";
@@ -4507,10 +4662,13 @@ static void tooltip_font_begin(void) {
   Style ws = tooltip_style();
   g_tip_align = ws.text_align_set ? ws.text_align : 0;
   g_tip_wrap = 0;
-  if (ws.max_width_set && ws.max_width > 0) {
+  int tip_limit = ws.width_set && ws.width > 0 ? ws.width
+                  : ws.max_width_set && ws.max_width > 0 ? ws.max_width
+                                                         : 0;
+  if (tip_limit > 0) {
     int pl = ws.padding_left_set ? ws.padding_left : MENU_PAD_H;
     int pr = ws.padding_right_set ? ws.padding_right : MENU_PAD_H;
-    g_tip_wrap = ws.max_width - pl - pr;
+    g_tip_wrap = tip_limit - pl - pr;
     if (g_tip_wrap < 1)
       g_tip_wrap = 1;
   }
@@ -4644,7 +4802,20 @@ static void tooltip_show(void) {
   tip.pad_r = pst.padding_right_set ? pst.padding_right : MENU_PAD_H;
   tip.width = tw + tip.pad_l + tip.pad_r;
   tip.text_x = tip.pad_l;
-  if (pst.min_width_set && pst.min_width > (int)tip.width) {
+  if (pst.width_set && pst.width > 0) {
+    // Fixed width: `width` is the area inside the border (text is wrapped to
+    // width - padding); the border is added outside it on each side.
+    int bl = (pst.border_w_set & (1u << 3)) ? pst.border_w[3] : 1;
+    int br = (pst.border_w_set & (1u << 1)) ? pst.border_w[1] : 1;
+    int extra = pst.width - (tw + tip.pad_l + tip.pad_r);
+    if (extra < 0)
+      extra = 0;
+    tip.text_x = bl + tip.pad_l +
+                 (pst.text_align == 1 && pst.text_align_set ? 0
+                  : pst.text_align == 3 && pst.text_align_set ? extra
+                                                              : extra / 2);
+    tip.width = pst.width + bl + br;
+  } else if (pst.min_width_set && pst.min_width > (int)tip.width) {
     // min-width widens the box; text-align places the text (default centered)
     int extra = pst.min_width - (int)tip.width;
     tip.text_x = tip.pad_l + (pst.text_align == 1 && pst.text_align_set ? 0
@@ -6453,6 +6624,8 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
     ms->min_width = s.min_width;
   if (s.max_width_set)
     ms->max_width = s.max_width;
+  if (s.width_set)
+    ms->width = s.width;
   for (int i = 0; i < 4; i++) {
     if (s.border_w_set & (1u << i))
       ms->border_w[i] = s.border_w[i];
@@ -6467,6 +6640,8 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
     ms->transition = s.transition;
   if (s.animation_set)
     ms->animation = s.animation;
+  if (s.font_weight_set)
+    snprintf(ms->font_weight, sizeof(ms->font_weight), "%s", s.font_weight);
 }
 
 static void apply_css(ModuleStyle *ms, const char *module, const char *state) {
@@ -6587,6 +6762,17 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   Style hov_ws =
       style_resolve_module_only(&g_style_sheet, "workspaces", "hover");
   rt->st_tag_hover_css = style_overlay(&hov_tags, &hov_ws);
+  {
+    static const char *const tag_states[5] = {"active", "occupied", "urgent",
+                                              "empty", "inactive"};
+    for (int i = 0; i < 5; i++) {
+      char sn[32];
+      snprintf(sn, sizeof(sn), "%s:hover", tag_states[i]);
+      Style a = style_resolve_state_only(&g_style_sheet, "tags", sn);
+      Style b = style_resolve_state_only(&g_style_sheet, "workspaces", sn);
+      rt->st_tag_state_hover_css[i] = style_overlay(&a, &b);
+    }
+  }
   apply_css(&rt->st_layout, "layout", NULL);
   apply_css(&rt->st_title, "title", NULL);
   apply_css(&rt->st_clock, "clock", NULL);

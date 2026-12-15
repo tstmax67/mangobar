@@ -55,6 +55,7 @@ typedef struct {
     int radius; // corner radius; -1 = pill, >=0 explicit (0 = square)
     int min_width; // minimum module width
     int max_width; // maximum module width (text is ellipsized); 0 = none
+    int width; // fixed outer width (border-box, incl. margins); 0 = auto
     int text_align; // 1=left 2=center 3=right (valid when text_align_set)
     bool color_set;
     bool background_set;
@@ -67,6 +68,7 @@ typedef struct {
     bool radius_set;
     bool min_width_set;
     bool max_width_set;
+    bool width_set;
     bool text_align_set;
     // Per-side borders, index 0=top 1=right 2=bottom 3=left. Colors are
     // 0xRRGGBBAA; the *_set masks hold one bit per side.
@@ -78,6 +80,8 @@ typedef struct {
     AnimationSpec animation;
     bool transition_set;
     bool animation_set;
+    char font_weight[24]; // per-rule font-weight; empty = inherit the global one
+    bool font_weight_set;
 } Style;
 
 typedef struct {
@@ -111,7 +115,8 @@ typedef struct {
     // Global font settings (last font-* wins)
     char font_family[128];
     double font_size; // 0 = unset
-    char font_weight[32]; // empty = unset
+    char font_weight[32]; // global weight (from `*` / #bar); empty = unset
+    char menu_font_weight[32]; // `menu` rules; empty = follow the global one
     bool font_set;
     // CSS variables (@define-color)
     char var_names[MANGOBAR_MAX_VARS][64];
@@ -171,6 +176,9 @@ Style style_overlay(const Style *base, const Style *over);
 // Build an fcft font string from CSS font settings.
 // Returns fallback when no font is set. Static buffer.
 const char *style_font_string(const StyleSheet *ss, const char *fallback);
+// Rewrite the style=/weight= parts of an fcft font name for another weight.
+void style_font_with_weight(const char *base, const char *weight, char *out,
+                            size_t outsz);
 
 // Find default style file path; 0 found (fills out), -1 not found
 int style_find_default_path(char *out, size_t outsz);

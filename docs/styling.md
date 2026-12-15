@@ -14,10 +14,12 @@ description: Style mangobar modules using its supported CSS subset.
 | `padding` / `padding-left` / `padding-right` | Inner spacing |
 | `margin` / `margin-top` / `margin-left` / `margin-right` | Outer spacing |
 | `border-radius` | Corner radius (`-1` = pill, `0` = square) |
+| `width` | Fixed width of a module or `#tooltip`, not counting its border: the border is added outside it, so the room for text is always `width` minus padding (and margins, for modules) however thick the border is. Shorter text is aligned inside (see `text-align`), longer text is cut with `...` (tooltips wrap). Overrides `min-width` / `max-width`. `auto` or `0` clears it |
 | `min-width` | Minimum module width |
 | `text-align` | `left`, `center` or `right`: where text sits when the box is wider than the text. Default: centered for tags/layout, left for others. Tooltips: also aligns wrapped/multi-line text (default centered box) |
 | `max-width` | Maximum module width; longer text is cut with `...` (tooltips wrap instead). Includes padding and margins, like `min-width` |
-| `font-family` / `font-size` / `font-weight` | Font settings (global only) |
+| `font-family` / `font-size` | Font settings (global only) |
+| `font-weight` | Per module (`#layout { font-weight: bold }` leaves `#tags` alone). Set on `*` or `#bar` it is the default for every module; `#menu` and `#tooltip` have their own |
 
 ## Transitions and animations
 
@@ -42,13 +44,19 @@ description: Style mangobar modules using its supported CSS subset.
   `cubic-bezier()`, `steps()`.
 - Not supported: longhands such as `transition-duration`, `animation-fill-mode`,
   and animating `#bar`, `#tray`, `#tooltip` or menus.
-- `min-width` is still forced to the bar height, as before.
+- `min-width` is still forced to the bar height for `#tags` and `#layout`, as
+  before. An explicit `width` is honoured as written, even below the bar height.
+- `width` is not animatable, and it overrides `min-width`; to animate a module's
+  size, transition `min-width` and leave `width` unset.
 - An `infinite` animation keeps redrawing the bar, which is a bit expensive for cpu.
 
 ## Colors
 
 Colors can be written as `#hex` values (`#RGB`, `#RRGGBB`, `#AARRGGBB`),
-`@define-color` variables, or the keyword `none` (transparent).
+`@define-color` variables, `mix()` / `shade()`, or the keywords `transparent`
+and `none` (both fully transparent). Variables may hold any of these, e.g.
+`@define-color clear transparent;`. Alpha is honoured on modules, tooltips
+and popup menus.
 
 ```css
 @define-color color-workspace-button-bg #504945;
@@ -125,7 +133,7 @@ follows the bar style.
 
 Supported properties: `color`, `background` (alpha can be used),
 `border-color`, `border-radius` (`-1` gives a pill shape), `min-width` (text stays centered),
-`padding`, `padding-left`, `padding-right`, `min-width`, `max-width`, `text-align`,
+`padding`, `padding-left`, `padding-right`, `width`, `min-width`, `max-width`, `text-align`,
 `font-family`, `font-size` and `font-weight`.
 Font settings not set in `#tooltip` follow the bar's global font.
 
@@ -182,7 +190,8 @@ separately (top, right, bottom, left):
 | `border-style` | `none` / `hidden` removes the border; other styles draw solid |
 
 - Borders are drawn inside the box and don't change its size; use `padding` to
-  keep text clear of them.
+  keep text clear of them. (With `width` set the border is added outside the
+  width instead, and text is inset by border + padding.)
 - Without a color, a module border uses its text color. Tooltips keep their
   default 1px grey border unless set; `border-color` now honors alpha.
 - Corners follow `border-radius`; sides with different widths or colors meet on

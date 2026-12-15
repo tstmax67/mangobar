@@ -8,7 +8,7 @@
  * Network states: network.connected / network.disconnected /
  *                 network.wifi / network.ethernet
  * Properties: color / background / padding / margin / border-radius /
- *             min-width / font-family / font-size / font-weight
+ *             width / min-width / max-width / font-family / font-size / font-weight
  * ========================================================= */
 
 /* ==================== Font ==================== */

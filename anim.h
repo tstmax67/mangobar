@@ -19,6 +19,7 @@ typedef struct {
   int radius; // -1=pill, >=0 explicit radius (0=square)
   int min_width; // minimum module width
   int max_width; // maximum module width, 0 = none
+  int width; // fixed outer width (border-box, incl. margins), 0 = auto
   int text_align; // 0=default (tags/layout centered, others left) 1=left 2=center 3=right
   bool center; // center text (tag buttons)
   int border_w[4]; // top, right, bottom, left (px); 0 = none
@@ -26,6 +27,7 @@ typedef struct {
   unsigned char border_c_set; // bit per side; unset = text color
   TransitionList transition;
   AnimationSpec animation;
+  char font_weight[24]; // "" = the bar's global weight
 } ModuleStyle;
 
 #define ANIM_MAX_SLOTS 64
