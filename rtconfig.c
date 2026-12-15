@@ -864,8 +864,7 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->tray_gap = 4;
   snprintf(cfg->brightness_dev, sizeof(cfg->brightness_dev), "%s",
            "");
-  snprintf(cfg->brightness_fmt, sizeof(cfg->brightness_fmt), "%s",
-           "☀{}%");
+  cfg->brightness_fmt[0] = '\0';
   cfg->brightness_scroll_step = 2.0;
   cfg->wireplumber_scroll_step = 5.0;
   cfg->wireplumber_max = 100.0;

@@ -1340,7 +1340,7 @@ static EntryGeom layout_module(Bar *bar, const char *module, int tag,
                                const char *text, const ModuleStyle *st,
                                uint32_t x, uint32_t buf_h, uint32_t group_max) {
   EntryGeom g = {.x0 = x, .x1 = x, .x2 = x, .end = x, .paint = x};
-  if (!text || !*text)
+  if (!text || (!*text && !st->keep_empty))
     return g;
   int32_t mn = 0, mx = 0;
   uint32_t tw = text_metrics_w(st->font_weight, text, &mn, &mx);
@@ -1373,7 +1373,7 @@ static void paint_module(Bar *bar, const char *module, int tag,
                          uint32_t y, pixman_image_t *fg,
                          pixman_image_t *fg_mask, pixman_image_t *bg,
                          uint32_t buf_h) {
-  if (!text || !*text)
+  if (!text || (!*text && !st->keep_empty))
     return;
   int32_t mn = 0, mx = 0;
   uint32_t tw = text_metrics_w(st->font_weight, text, &mn, &mx);
@@ -1758,8 +1758,10 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                                      g_cfg.brightness_icon_count,
                                      bar->brightness_pct);
       dst = texts[(*text_n)++];
-      format_int(module_fmt("brightness", g_cfg.brightness_fmt, bar),
-                 bar->brightness_pct, bicon, dst, 256);
+      const char *bfmt = module_fmt("brightness", g_cfg.brightness_fmt, bar);
+      dst[0] = '\0';
+      if (bfmt[0])
+        format_int(bfmt, bar->brightness_pct, bicon, dst, 256);
       ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_brightness,
                                 .module = "brightness", .tag = -1};
     }
@@ -2038,7 +2040,7 @@ static void fit_text_width(const char *text, char *out, size_t outsz,
 static uint32_t module_entry_width(const ModuleEntry *e) {
   if (e->is_tray)
     return e->width;
-  if (!e->text || !*e->text)
+  if (!e->text || (!*e->text && !e->st->keep_empty))
     return 0;
   int32_t mn, mx;
   uint32_t tw = text_metrics_w(e->st->font_weight, e->text, &mn, &mx);
@@ -5483,7 +5485,8 @@ static void update_brightness() {
         mb = 0;
       fclose(f2);
     }
-    bar->brightness_pct = mb ? (int)(b * 100 / mb) : 0;
+    // Round to nearest: truncating shows 29% for e.g. 76/255
+    bar->brightness_pct = mb ? (int)lround((double)b * 100 / mb) : 0;
   }
 }
 
@@ -7338,6 +7341,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css(&rt->st_cpu, "cpu", NULL);
   apply_css(&rt->st_mem, "mem", NULL);
   apply_css(&rt->st_brightness, "brightness", NULL);
+  rt->st_brightness.keep_empty = true; // visible without a "format"
   {
     Style wp_base = style_resolve(&g_style_sheet, "wireplumber", NULL);
     Style wp_muted =

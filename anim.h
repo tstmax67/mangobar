@@ -28,6 +28,7 @@ typedef struct {
   TransitionList transition;
   AnimationSpec animation;
   char font_weight[24]; // "" = the bar's global weight
+  bool keep_empty; // draw the box even when the text is empty
 } ModuleStyle;
 
 #define ANIM_MAX_SLOTS 64
