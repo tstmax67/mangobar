@@ -1,0 +1,66 @@
+#ifndef MANGOBAR_ANIM_H
+#define MANGOBAR_ANIM_H
+
+// CSS transitions and @keyframes animations for module styles.
+
+#include <pixman.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "style.h"
+
+typedef struct {
+  pixman_color_t fg, bg;
+  pixman_color_t gradient_end;
+  bool bg_gradient;
+  int gradient_dir; // 0=to bottom 1=to top 2=to left 3=to right
+  int pad_l, pad_r;
+  int margin_l, margin_r;
+  int radius; // -1=pill, >=0 explicit radius (0=square)
+  int min_width; // minimum module width
+  int max_width; // maximum module width, 0 = none
+  int text_align; // 0=default (tags/layout centered, others left) 1=left 2=center 3=right
+  bool center; // center text (tag buttons)
+  int border_w[4]; // top, right, bottom, left (px); 0 = none
+  pixman_color_t border_c[4];
+  unsigned char border_c_set; // bit per side; unset = text color
+  TransitionList transition;
+  AnimationSpec animation;
+} ModuleStyle;
+
+#define ANIM_MAX_SLOTS 64
+#define ANIM_PROPS 9
+#define ANIM_VALUES 18
+
+typedef struct {
+  bool active;
+  uint64_t start;
+  TransitionItem spec;
+} AnimTrack;
+
+typedef struct {
+  char ident[112];
+  bool used, seen;
+  double to[ANIM_VALUES];    // latest target
+  double from[ANIM_VALUES];  // transition start values
+  double shown[ANIM_VALUES]; // values drawn last frame
+  int gradient_dir;
+  AnimTrack track[ANIM_PROPS];
+  char anim_name[32];
+  uint64_t anim_start;
+} AnimSlot;
+
+typedef struct {
+  AnimSlot slots[ANIM_MAX_SLOTS];
+  bool running; // another frame is needed
+} AnimState;
+
+void anim_frame_begin(AnimState *as);
+// Write the style to draw now into *out. `ident` must be stable across frames.
+void anim_apply(AnimState *as, const StyleSheet *ss, const char *ident,
+                const ModuleStyle *target, int height, uint64_t now,
+                ModuleStyle *out);
+// Forget modules that were not drawn in this frame.
+void anim_frame_end(AnimState *as);
+
+#endif

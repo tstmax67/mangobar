@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <math.h>
 #include "style.h"
 
 #include <ctype.h>
@@ -227,6 +228,8 @@ static const char *find_var(const StyleSheet *ss, const char *name) {
 
 // Resolve a color value to hex:
 // supports #hex, @var, linear-gradient(...) (first color), none (transparent)
+static int parse_color_token(const StyleSheet *ss, const char *tok,
+                             uint32_t *out, int depth);
 static int resolve_color_value(const StyleSheet *ss, const char *val,
                                char *out, size_t outsz) {
   const char *p = val;
@@ -234,6 +237,13 @@ static int resolve_color_value(const StyleSheet *ss, const char *val,
     p++;
   if (strncmp(p, "none", 4) == 0) {
     snprintf(out, outsz, "#00000000");
+    return 1;
+  }
+  if (strncmp(p, "mix(", 4) == 0 || strncmp(p, "shade(", 6) == 0) {
+    uint32_t fc;
+    if (!parse_color_token(ss, p, &fc, 0))
+      return 0;
+    snprintf(out, outsz, "#%08x", fc);
     return 1;
   }
   if (*p == '#') {
@@ -309,12 +319,88 @@ static uint32_t mix_colors(uint32_t a, uint32_t b, double t) {
 }
 
 // Resolve a single color token: #hex, @var, or mix(color, color, t).
+// GTK-style shade(): scale lightness and saturation (HLS) by `f`, keep alpha.
+static uint32_t shade_color(uint32_t col, double f) {
+  double r = ((col >> 24) & 0xff) / 255.0, g = ((col >> 16) & 0xff) / 255.0,
+         b = ((col >> 8) & 0xff) / 255.0;
+  double mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+  double mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+  double l = (mx + mn) / 2, s = 0, h = 0;
+  if (mx != mn) {
+    double d = mx - mn;
+    s = l <= 0.5 ? d / (mx + mn) : d / (2 - mx - mn);
+    if (mx == r)
+      h = (g - b) / d + (g < b ? 6 : 0);
+    else if (mx == g)
+      h = (b - r) / d + 2;
+    else
+      h = (r - g) / d + 4;
+  }
+  l *= f;
+  s *= f;
+  l = l < 0 ? 0 : l > 1 ? 1 : l;
+  s = s < 0 ? 0 : s > 1 ? 1 : s;
+  double m2 = l <= 0.5 ? l * (1 + s) : l + s - l * s, m1 = 2 * l - m2;
+  double out[3];
+  for (int i = 0; i < 3; i++) {
+    double t = h + (1 - i) * 2; // r: h+2, g: h, b: h-2 (in sextants)
+    t = fmod(t + 12, 6);
+    double v;
+    if (s == 0)
+      v = l;
+    else if (t < 1)
+      v = m1 + (m2 - m1) * t;
+    else if (t < 3)
+      v = m2;
+    else if (t < 4)
+      v = m1 + (m2 - m1) * (4 - t);
+    else
+      v = m1;
+    out[i] = v;
+  }
+  uint32_t o = col & 0xff;
+  for (int i = 0; i < 3; i++) {
+    int q = (int)(out[i] * 255.0 + 0.5);
+    q = q < 0 ? 0 : q > 255 ? 255 : q;
+    o |= (uint32_t)q << (24 - 8 * i);
+  }
+  return o;
+}
+
 static int parse_color_token(const StyleSheet *ss, const char *tok,
                              uint32_t *out, int depth) {
   if (depth > 8)
     return 0;
   while (*tok && isspace((unsigned char)*tok))
     tok++;
+  if (strncmp(tok, "shade(", 6) == 0) {
+    // shade(<color>, <factor>): factor > 1 lightens, < 1 darkens
+    const char *p = tok + 6, *comma = NULL;
+    int d = 0;
+    for (; *p; p++) {
+      if (*p == '(')
+        d++;
+      else if (*p == ')') {
+        if (d == 0)
+          break;
+        d--;
+      } else if (*p == ',' && d == 0 && !comma)
+        comma = p;
+    }
+    if (!comma)
+      return 0;
+    char cbuf[96];
+    size_t n = (size_t)(comma - (tok + 6));
+    if (n >= sizeof(cbuf))
+      return 0;
+    memcpy(cbuf, tok + 6, n);
+    cbuf[n] = '\0';
+    uint32_t base;
+    if (!parse_color_token(ss, cbuf, &base, depth + 1))
+      return 0;
+    *out = shade_color(base, atof(comma + 1));
+    return 1;
+  }
   if (strncmp(tok, "mix(", 4) == 0) {
     const char *p = tok + 4;
     // Split the arguments on top-level commas (track paren depth).
@@ -491,11 +577,344 @@ static void parse_int_pair(const char *s, int *a, int *b) {
     *b = *a;
 }
 
+// ---------- transition / animation ----------
+// Split in place on top-level separators (commas, or whitespace if sep == 0).
+static int split_top(char *s, char sep, char **out, int max) {
+  int n = 0, depth = 0;
+  char *start = s;
+  for (;; s++) {
+    if (*s == '(')
+      depth++;
+    else if (*s == ')')
+      depth--;
+    bool cut = !*s || (depth == 0 && (sep ? *s == sep
+                                          : isspace((unsigned char)*s) != 0));
+    if (!cut)
+      continue;
+    bool end = !*s;
+    *s = '\0';
+    while (isspace((unsigned char)*start))
+      start++;
+    if (*start && n < max)
+      out[n++] = start;
+    if (end)
+      return n;
+    start = s + 1;
+  }
+}
+
+static bool parse_time(const char *s, int *ms) {
+  char *end;
+  double v = strtod(s, &end);
+  if (end == s || !(v >= -3600000 && v <= 3600000))
+    return false;
+  if (strcasecmp(end, "s") == 0)
+    v *= 1000;
+  else if (strcasecmp(end, "ms") != 0 && !(v == 0 && !*end))
+    return false;
+  if (!(v >= -3600000 && v <= 3600000))
+    return false;
+  *ms = (int)v;
+  return true;
+}
+
+static bool parse_easing(const char *s, Easing *e) {
+  static const struct {
+    const char *name;
+    double x1, y1, x2, y2;
+  } named[] = {{"linear", 0, 0, 1, 1},        {"ease", .25, .1, .25, 1},
+               {"ease-in", .42, 0, 1, 1},     {"ease-out", 0, 0, .58, 1},
+               {"ease-in-out", .42, 0, .58, 1}};
+  for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); i++)
+    if (strcmp(s, named[i].name) == 0) {
+      *e = (Easing){named[i].x1, named[i].y1, named[i].x2, named[i].y2, 0, false};
+      return true;
+    }
+  double a, b, c, d;
+  if (sscanf(s, "cubic-bezier( %lf , %lf , %lf , %lf )", &a, &b, &c, &d) == 4) {
+    *e = (Easing){a, b, c, d, 0, false};
+    return true;
+  }
+  int n;
+  if (sscanf(s, "steps( %d", &n) == 1 && n > 0) {
+    *e = (Easing){0, 0, 1, 1, n, strstr(s, "start") != NULL};
+    return true;
+  }
+  return false;
+}
+
+static unsigned transition_props(const char *s) {
+  // Order matches the property indices in anim.c
+  static const char *names[] = {"color",        "background",  "border-radius",
+                                "padding-left", "padding-right", "margin-left",
+                                "margin-right", "min-width"};
+  if (strcmp(s, "all") == 0)
+    return 0xff;
+  if (strcmp(s, "background-color") == 0)
+    return 1u << 1;
+  if (strcmp(s, "padding") == 0)
+    return (1u << 3) | (1u << 4);
+  if (strcmp(s, "margin") == 0)
+    return (1u << 5) | (1u << 6);
+  for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    if (strcmp(s, names[i]) == 0)
+      return 1u << i;
+  return 0;
+}
+
+static void parse_transition(const char *val, TransitionList *list) {
+  char buf[512];
+  snprintf(buf, sizeof(buf), "%s", val);
+  char *items[MANGOBAR_MAX_TRANSITIONS];
+  int n = split_top(buf, ',', items, MANGOBAR_MAX_TRANSITIONS);
+  memset(list, 0, sizeof(*list));
+  for (int i = 0; i < n; i++) {
+    char *tok[8];
+    int nt = split_top(items[i], 0, tok, 8);
+    TransitionItem it = {.props = 0xff, .easing = {.25, .1, .25, 1, 0, false}};
+    int times = 0, ms;
+    for (int j = 0; j < nt; j++) {
+      if (parse_time(tok[j], &ms)) {
+        if (times++ == 0)
+          it.duration_ms = ms > 0 ? ms : 0;
+        else
+          it.delay_ms = ms;
+      } else if (!parse_easing(tok[j], &it.easing)) {
+        it.props = transition_props(tok[j]); // "none"/unknown -> 0
+      }
+    }
+    if (it.props)
+      list->items[list->count++] = it;
+  }
+}
+
+// Only the first animation of a comma-separated list is used.
+static void parse_animation(const char *val, AnimationSpec *a) {
+  char buf[512];
+  snprintf(buf, sizeof(buf), "%s", val);
+  char *first[1], *tok[10];
+  memset(a, 0, sizeof(*a));
+  a->iterations = 1;
+  a->easing = (Easing){.25, .1, .25, 1, 0, false};
+  if (split_top(buf, ',', first, 1) != 1)
+    return;
+  int nt = split_top(first[0], 0, tok, 10);
+  static const char *dirs[] = {"normal", "reverse", "alternate",
+                               "alternate-reverse"};
+  int times = 0, ms;
+  for (int j = 0; j < nt; j++) {
+    char *end;
+    double num = strtod(tok[j], &end);
+    int dir = -1;
+    for (int k = 0; k < 4; k++)
+      if (strcmp(tok[j], dirs[k]) == 0)
+        dir = k;
+    if (parse_time(tok[j], &ms) && !(ms == 0 && !strchr(tok[j], 's'))) {
+      if (times++ == 0)
+        a->duration_ms = ms > 0 ? ms : 0;
+      else
+        a->delay_ms = ms;
+    } else if (strcmp(tok[j], "infinite") == 0) {
+      a->iterations = -1;
+    } else if (end != tok[j] && !*end && num >= 0 && num <= 1000000) {
+      a->iterations = (int)num;
+    } else if (dir >= 0) {
+      a->direction = dir;
+    } else if (!parse_easing(tok[j], &a->easing) && strcmp(tok[j], "none")) {
+      snprintf(a->name, sizeof(a->name), "%s", tok[j]);
+    }
+  }
+}
+
+// ---- borders ----
+// Split a CSS value on whitespace outside parentheses (for "mix(a, b, 0.3)").
+static int split_css_tokens(const char *s, char tok[][96], int max) {
+  int n = 0, depth = 0;
+  size_t len = 0;
+  for (const char *p = s;; p++) {
+    bool end = *p == '\0' || *p == ';' || *p == '!';
+    if (end || (isspace((unsigned char)*p) && depth == 0)) {
+      if (len && n < max) {
+        tok[n][len] = '\0';
+        n++;
+      }
+      len = 0;
+      if (end)
+        break;
+      continue;
+    }
+    if (*p == '(')
+      depth++;
+    else if (*p == ')' && depth > 0)
+      depth--;
+    if (len + 1 < 96 && n < max)
+      tok[n][len++] = *p;
+  }
+  return n;
+}
+
+static void border_put_w(Style *st, unsigned mask, int w) {
+  for (int i = 0; i < 4; i++)
+    if (mask & (1u << i)) {
+      st->border_w[i] = w < 0 ? 0 : w;
+      st->border_w_set |= (unsigned char)(1u << i);
+    }
+}
+
+static void border_put_c(Style *st, unsigned mask, uint32_t c) {
+  for (int i = 0; i < 4; i++)
+    if (mask & (1u << i)) {
+      st->border_c[i] = c;
+      st->border_c_set |= (unsigned char)(1u << i);
+    }
+  if (mask == 0xf) {
+    st->border_color = c; // legacy: menu and tooltip read this
+    st->border_color_set = true;
+  }
+}
+
+// Width token: "2px", "2", thin/medium/thick. Returns false if not a width.
+static bool border_width_token(const char *t, int *w) {
+  if (!strcasecmp(t, "thin"))
+    *w = 1;
+  else if (!strcasecmp(t, "medium"))
+    *w = 3;
+  else if (!strcasecmp(t, "thick"))
+    *w = 5;
+  else if (isdigit((unsigned char)t[0]) || t[0] == '.')
+    *w = parse_int(t);
+  else
+    return false;
+  return true;
+}
+
+static bool border_style_token(const char *t) {
+  static const char *k[] = {"none",   "hidden", "solid",  "dashed", "dotted",
+                            "double", "groove", "ridge",  "inset",  "outset"};
+  for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+    if (!strcasecmp(t, k[i]))
+      return true;
+  return false;
+}
+
+// "border: <width> <style> <color>" for the sides in `mask`. Omitted width
+// defaults to 1px, "none"/"hidden" gives 0.
+static void border_shorthand(const StyleSheet *ss, Style *st, unsigned mask,
+                             const char *val) {
+  char tok[4][96];
+  int n = split_css_tokens(val, tok, 4);
+  int w = 1;
+  bool none = false;
+  for (int i = 0; i < n; i++) {
+    int tw;
+    char cb[64];
+    uint32_t col;
+    if (border_width_token(tok[i], &tw))
+      w = tw;
+    else if (border_style_token(tok[i]))
+      none = !strcasecmp(tok[i], "none") || !strcasecmp(tok[i], "hidden");
+    else if (resolve_color_value(ss, tok[i], cb, sizeof(cb)) &&
+             parse_hex_color(cb, &col))
+      border_put_c(st, mask, col);
+  }
+  border_put_w(st, mask, none ? 0 : w);
+}
+
+// Side mask for "border-<side>"-style names; 0 if `s` is not a side.
+static unsigned border_side_mask(const char *s, size_t len) {
+  if (len == 3 && !strncmp(s, "top", 3))
+    return 1;
+  if (len == 5 && !strncmp(s, "right", 5))
+    return 2;
+  if (len == 6 && !strncmp(s, "bottom", 6))
+    return 4;
+  if (len == 4 && !strncmp(s, "left", 4))
+    return 8;
+  return 0;
+}
+
+// Handles border, border-width/-style/-color and the per-side forms
+// (border-top, border-top-width, ...). Returns true when `prop` was a border
+// property.
+static bool apply_border_decl(const StyleSheet *ss, Style *st,
+                              const char *prop, const char *val) {
+  if (strncmp(prop, "border", 6) != 0)
+    return false;
+  const char *r = prop + 6;
+  if (!*r) {
+    border_shorthand(ss, st, 0xf, val);
+    return true;
+  }
+  if (*r != '-')
+    return false;
+  r++;
+  unsigned mask = 0xf;
+  const char *dash = strchr(r, '-');
+  size_t sl = dash ? (size_t)(dash - r) : strlen(r);
+  unsigned sm = border_side_mask(r, sl);
+  const char *kind;
+  if (sm) {
+    mask = sm;
+    kind = dash ? dash + 1 : "";
+  } else {
+    kind = r;
+  }
+  if (!*kind) { // border-top
+    border_shorthand(ss, st, mask, val);
+    return true;
+  }
+  if (strcmp(kind, "width") == 0) {
+    char tok[4][96];
+    int n = split_css_tokens(val, tok, 4), w[4] = {0};
+    if (n == 0)
+      return true;
+    for (int i = 0; i < n; i++)
+      if (!border_width_token(tok[i], &w[i]))
+        return true;
+    if (sm) { // single side: first value only
+      border_put_w(st, mask, w[0]);
+      return true;
+    }
+    // CSS order: 1 = all, 2 = vertical/horizontal, 3 = top/horizontal/bottom
+    int t = w[0], rt = n > 1 ? w[1] : w[0];
+    int b = n > 2 ? w[2] : w[0], l = n > 3 ? w[3] : rt;
+    border_put_w(st, 1, t);
+    border_put_w(st, 2, rt);
+    border_put_w(st, 4, b);
+    border_put_w(st, 8, l);
+    return true;
+  }
+  if (strcmp(kind, "style") == 0) {
+    char tok[1][96];
+    if (split_css_tokens(val, tok, 1) &&
+        (!strcasecmp(tok[0], "none") || !strcasecmp(tok[0], "hidden")))
+      border_put_w(st, mask, 0);
+    return true;
+  }
+  if (strcmp(kind, "color") == 0) {
+    char cb[64];
+    uint32_t col;
+    if (resolve_color_value(ss, val, cb, sizeof(cb)) &&
+        parse_hex_color(cb, &col))
+      border_put_c(st, mask, col);
+    return true;
+  }
+  return false; // border-radius etc.
+}
+
 static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
                        const char *val) {
   uint32_t c;
   char color_buf[64];
-  if (strcmp(prop, "color") == 0 &&
+  if (apply_border_decl(ss, st, prop, val))
+    return;
+  if (strcmp(prop, "transition") == 0) {
+    parse_transition(val, &st->transition);
+    st->transition_set = true;
+  } else if (strcmp(prop, "animation") == 0) {
+    parse_animation(val, &st->animation);
+    st->animation_set = true;
+  } else if (strcmp(prop, "color") == 0 &&
       resolve_color_value(ss, val, color_buf, sizeof(color_buf)) &&
       parse_hex_color(color_buf, &c)) {
     st->color = c;
@@ -516,14 +935,25 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
       st->bg_gradient = false;
       st->background_set = true;
     }
-  } else if (strcmp(prop, "border-color") == 0 &&
-             resolve_color_value(ss, val, color_buf, sizeof(color_buf)) &&
-             parse_hex_color(color_buf, &c)) {
-    st->border_color = c;
-    st->border_color_set = true;
   } else if (strcmp(prop, "border-radius") == 0) {
     st->radius = parse_int(val);
     st->radius_set = true;
+  } else if (strcmp(prop, "text-align") == 0) {
+    const char *v = val;
+    while (*v && isspace((unsigned char)*v))
+      v++;
+    if (!strncasecmp(v, "left", 4) || !strncasecmp(v, "start", 5))
+      st->text_align = 1;
+    else if (!strncasecmp(v, "center", 6))
+      st->text_align = 2;
+    else if (!strncasecmp(v, "right", 5) || !strncasecmp(v, "end", 3))
+      st->text_align = 3;
+    else
+      st->text_align = 0;
+    st->text_align_set = st->text_align != 0;
+  } else if (strcmp(prop, "max-width") == 0) {
+    st->max_width = parse_int(val);
+    st->max_width_set = true;
   } else if (strcmp(prop, "min-width") == 0) {
     st->min_width = parse_int(val);
     st->min_width_set = true;
@@ -596,7 +1026,7 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
       ss->font_set = true;
     }
   }
-  // Ignore: font shorthand, border, border-radius, opacity, etc.
+  // Ignore: font shorthand, opacity, etc.
 }
 
 void style_sheet_init(StyleSheet *ss) {
@@ -604,6 +1034,48 @@ void style_sheet_init(StyleSheet *ss) {
 }
 
 // Parse a selector string (with optional state) into module / state
+// Parse "#a #b", "#a > #b", "#a.state > #b.state" (last compound must be an
+// #id). Fills parent/module/state; returns false for anything else so the
+// legacy single-selector parser handles it.
+static bool parse_chain_selector(const char *sel, char *parent, size_t psz,
+                                 char *module, size_t msz, char *state,
+                                 size_t ssz) {
+  char buf[256];
+  snprintf(buf, sizeof(buf), "%s", sel);
+  for (char *q = buf; *q; q++)
+    if (*q == '>')
+      *q = ' ';
+  char *toks[8];
+  int n = 0;
+  char *save = NULL;
+  for (char *t = strtok_r(buf, " \t\r\n", &save); t && n < 8;
+       t = strtok_r(NULL, " \t\r\n", &save))
+    toks[n++] = t;
+  if (n < 2 || toks[n - 1][0] != '#' || toks[n - 2][0] != '#')
+    return false;
+  // Nearest ancestor only; deeper ancestors (#bar ...) are accepted and ignored
+  const char *a = toks[n - 2] + 1;
+  size_t al = strcspn(a, ".:");
+  if (al == 0 || al >= psz)
+    return false;
+  memcpy(parent, a, al);
+  parent[al] = '\0';
+  const char *m = toks[n - 1] + 1;
+  size_t ml = strcspn(m, ".:");
+  if (ml == 0 || ml >= msz)
+    return false;
+  memcpy(module, m, ml);
+  module[ml] = '\0';
+  state[0] = '\0';
+  if (m[ml]) {
+    snprintf(state, ssz, "%s", m + ml + 1);
+  }
+  // "#bar #cpu" / "#bar > #cpu": the bar is the implicit root, not a scope
+  if (strcmp(parent, "bar") == 0 || strcmp(parent, "*") == 0)
+    parent[0] = '\0';
+  return true;
+}
+
 static void parse_selector(const char *sel, char *module, size_t msz,
                            char *state, size_t ssz) {
   module[0] = state[0] = '\0';
@@ -681,6 +1153,110 @@ static void parse_selector(const char *sel, char *module, size_t msz,
   }
 }
 
+// Read one "prop: value" from a block; false at the closing brace or EOF.
+static bool next_decl(const char **pp, char *prop, size_t psz, char *val,
+                      size_t vsz, char **vp) {
+  const char *p = *pp;
+  skip_ws_comments(&p);
+  if (!*p || *p == '}') {
+    *pp = *p ? p + 1 : p;
+    return false;
+  }
+  size_t pl = 0;
+  while (*p && *p != ':' && *p != ';' && *p != '}' && pl < psz - 1)
+    prop[pl++] = *p++;
+  while (pl > 0 && isspace((unsigned char)prop[pl - 1]))
+    pl--;
+  prop[pl] = '\0';
+  while (*p && *p != ':' && *p != ';' && *p != '}')
+    p++;
+  if (*p == ':')
+    p++;
+  skip_ws_comments(&p);
+  size_t vl = 0;
+  while (*p && *p != ';' && *p != '}' && vl < vsz - 1)
+    val[vl++] = *p++;
+  while (vl > 0 && isspace((unsigned char)val[vl - 1]))
+    vl--;
+  val[vl] = '\0';
+  *vp = val;
+  if (*p == ';')
+    p++;
+  *pp = p;
+  return true;
+}
+
+static void add_frame(Keyframes *kf, double offset, const Style *decl) {
+  int i = 0;
+  while (i < kf->count && kf->frames[i].offset < offset)
+    i++;
+  if (i < kf->count && kf->frames[i].offset == offset) {
+    kf->frames[i].style = style_overlay(&kf->frames[i].style, decl);
+    return;
+  }
+  if (kf->count >= MANGOBAR_MAX_FRAMES)
+    return;
+  memmove(&kf->frames[i + 1], &kf->frames[i],
+          sizeof(KeyFrame) * (size_t)(kf->count - i));
+  kf->frames[i] = (KeyFrame){offset, *decl};
+  kf->count++;
+}
+
+// *pp points just past "@keyframes".
+static void parse_keyframes(StyleSheet *ss, const char **pp) {
+  const char *p = *pp;
+  skip_ws_comments(&p);
+  Keyframes kf = {0};
+  size_t nl = 0;
+  while (*p && *p != '{' && !isspace((unsigned char)*p)) {
+    if (nl < sizeof(kf.name) - 1)
+      kf.name[nl++] = *p;
+    p++;
+  }
+  while (*p && *p != '{')
+    p++;
+  if (*p)
+    p++;
+  for (;;) {
+    skip_ws_comments(&p);
+    if (!*p || *p == '}')
+      break;
+    char sel[128];
+    size_t sl = 0;
+    while (*p && *p != '{') {
+      if (sl < sizeof(sel) - 1)
+        sel[sl++] = *p;
+      p++;
+    }
+    sel[sl] = '\0';
+    if (*p)
+      p++;
+    Style decl = {0};
+    char prop[64], val[512], *vp;
+    while (next_decl(&p, prop, sizeof(prop), val, sizeof(val), &vp))
+      if (strncmp(prop, "font-", 5) != 0) // fonts are global, not animatable
+        apply_decl(ss, &decl, prop, vp);
+    char *items[MANGOBAR_MAX_FRAMES];
+    int n = split_top(sel, ',', items, MANGOBAR_MAX_FRAMES);
+    for (int i = 0; i < n; i++) {
+      double off;
+      if (strncmp(items[i], "from", 4) == 0)
+        off = 0;
+      else if (strncmp(items[i], "to", 2) == 0)
+        off = 1;
+      else
+        off = atof(items[i]) / 100.0;
+      if (off >= 0 && off <= 1)
+        add_frame(&kf, off, &decl);
+    }
+  }
+  if (*p == '}')
+    p++;
+  *pp = p;
+  if (kf.name[0] && kf.count && ss->keyframes_count < MANGOBAR_MAX_KEYFRAMES)
+    ss->keyframes[ss->keyframes_count++] = kf;
+}
+
 static int style_parse_internal(StyleSheet *ss, const char *buf,
                                 const char *base_dir, char (*stack)[PATH_MAX],
                                 int depth) {
@@ -739,22 +1315,9 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       continue;
     }
 
-    // Skip @keyframes ... { ... } blocks
     if (strncmp(p, "@keyframes", 10) == 0) {
-      while (*p && *p != '{')
-        p++;
-      if (*p == '{') {
-        int depth = 0;
-        while (*p) {
-          if (*p == '{')
-            depth++;
-          else if (*p == '}' && --depth <= 0) {
-            p++;
-            break;
-          }
-          p++;
-        }
-      }
+      p += 10;
+      parse_keyframes(ss, &p);
       continue;
     }
 
@@ -771,42 +1334,16 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
 
     // Declaration block
     Style decl = {0};
+    int tfs = 0;
+    char tff[128] = "", tfw[32] = "";
     for (;;) {
-      skip_ws_comments(&p);
-      if (!*p)
+      char prop[64], val[512];
+      char *vp;
+      if (!next_decl(&p, prop, sizeof(prop), val, sizeof(val), &vp))
         break;
-      if (*p == '}') {
-        p++;
-        break;
-      }
-      char prop[64];
-      size_t pl = 0;
-      while (*p && *p != ':' && *p != ';' && *p != '}' &&
-             pl < sizeof(prop) - 1)
-        prop[pl++] = *p++;
-      prop[pl] = '\0';
-      while (*p && *p != ':' && *p != ';' && *p != '}')
-        p++;
-      if (*p == ':')
-        p++;
-      skip_ws_comments(&p);
-      char val[512];
-      size_t vl = 0;
-      while (*p && *p != ';' && *p != '}' && vl < sizeof(val) - 1)
-        val[vl++] = *p++;
-      val[vl] = '\0';
-      char *vp = val;
-      while (*vp && isspace((unsigned char)*vp))
-        vp++;
-      char *ve = val + vl;
-      while (ve > vp && isspace((unsigned char)ve[-1]))
-        ve--;
-      *ve = '\0';
-      if (*p == ';')
-        p++;
       if (prop[0]) {
         if (is_tooltip_rule && strcmp(prop, "font-size") == 0)
-          ss->tooltip_font_size = parse_int(vp);
+          tfs = parse_int(vp);
         else if (is_tooltip_rule && (strcmp(prop, "font-family") == 0 ||
                                      strcmp(prop, "font-weight") == 0)) {
           // Parse with the shared code, keep the result for the tooltip only
@@ -817,11 +1354,9 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
           memcpy(ow, ss->font_weight, sizeof(ow));
           apply_decl(ss, &decl, prop, vp);
           if (strcmp(prop, "font-family") == 0)
-            memcpy(ss->tooltip_font_family, ss->font_family,
-                   sizeof(ss->tooltip_font_family));
+            snprintf(tff, sizeof(tff), "%s", ss->font_family);
           else
-            memcpy(ss->tooltip_font_weight, ss->font_weight,
-                   sizeof(ss->tooltip_font_weight));
+            snprintf(tfw, sizeof(tfw), "%s", ss->font_weight);
           memcpy(ss->font_family, of, sizeof(of));
           memcpy(ss->font_weight, ow, sizeof(ow));
           ss->font_set = os;
@@ -840,10 +1375,31 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
     char *tok = strtok(cs, ",");
     while (tok && ss->rule_count < MANGOBAR_MAX_STYLE_RULES) {
       StyleRule *r = &ss->rules[ss->rule_count++];
-      parse_selector(tok, r->module, sizeof(r->module), r->state,
-                     sizeof(r->state));
+      memset(r, 0, sizeof(*r));
+      if (!parse_chain_selector(tok, r->parent, sizeof(r->parent), r->module,
+                                sizeof(r->module), r->state,
+                                sizeof(r->state)))
+        parse_selector(tok, r->module, sizeof(r->module), r->state,
+                       sizeof(r->state));
       r->style = decl;
-      if (strcmp(r->module, "menu") == 0 && r->state[0] == '\0') {
+      if (strcmp(r->module, "tooltip") == 0) {
+        if (r->parent[0]) {
+          r->tip_font_size = tfs;
+          snprintf(r->tip_font_family, sizeof(r->tip_font_family), "%s", tff);
+          snprintf(r->tip_font_weight, sizeof(r->tip_font_weight), "%s", tfw);
+        } else {
+          if (tfs)
+            ss->tooltip_font_size = tfs;
+          if (tff[0])
+            snprintf(ss->tooltip_font_family,
+                     sizeof(ss->tooltip_font_family), "%s", tff);
+          if (tfw[0])
+            snprintf(ss->tooltip_font_weight,
+                     sizeof(ss->tooltip_font_weight), "%s", tfw);
+        }
+      }
+      if (!r->parent[0] && strcmp(r->module, "menu") == 0 &&
+          r->state[0] == '\0') {
         apply_rule(&ss->menu, r);
         if (r->style.radius_set)
           ss->menu_radius = r->style.radius;
@@ -942,6 +1498,14 @@ static void apply_rule(Style *dst, const StyleRule *r) {
   }
   if (s->border_color_set)
     dst->border_color = s->border_color;
+  for (int i = 0; i < 4; i++) {
+    if (s->border_w_set & (1u << i))
+      dst->border_w[i] = s->border_w[i];
+    if (s->border_c_set & (1u << i))
+      dst->border_c[i] = s->border_c[i];
+  }
+  dst->border_w_set |= s->border_w_set;
+  dst->border_c_set |= s->border_c_set;
   if (s->padding_left_set)
     dst->padding_left = s->padding_left;
   if (s->padding_right_set)
@@ -956,6 +1520,16 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->radius = s->radius;
   if (s->min_width_set)
     dst->min_width = s->min_width;
+  if (s->max_width_set)
+    dst->max_width = s->max_width;
+  if (s->text_align_set)
+    dst->text_align = s->text_align;
+  if (s->transition_set)
+    dst->transition = s->transition;
+  if (s->animation_set)
+    dst->animation = s->animation;
+  dst->transition_set |= s->transition_set;
+  dst->animation_set |= s->animation_set;
   dst->color_set |= s->color_set;
   dst->background_set |= s->background_set;
   dst->border_color_set |= s->border_color_set;
@@ -966,6 +1540,8 @@ static void apply_rule(Style *dst, const StyleRule *r) {
   dst->margin_right_set |= s->margin_right_set;
   dst->radius_set |= s->radius_set;
   dst->min_width_set |= s->min_width_set;
+  dst->max_width_set |= s->max_width_set;
+  dst->text_align_set |= s->text_align_set;
 }
 
 Style style_overlay(const Style *base, const Style *over) {
@@ -981,6 +1557,8 @@ Style style_resolve(const StyleSheet *ss, const char *module,
   // 1. "*" rules
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
+    if (r->parent[0])
+      continue;
     if (strcmp(r->module, "*") == 0 &&
         (r->state[0] == '\0' ||
          (state && strcmp(r->state, state) == 0)))
@@ -989,6 +1567,8 @@ Style style_resolve(const StyleSheet *ss, const char *module,
   // 2. "#module"
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
+    if (r->parent[0])
+      continue;
     if (strcmp(r->module, module) == 0 && r->state[0] == '\0')
       apply_rule(&s, r);
   }
@@ -996,6 +1576,8 @@ Style style_resolve(const StyleSheet *ss, const char *module,
   if (state && state[0]) {
     for (int i = 0; i < ss->rule_count; i++) {
       const StyleRule *r = &ss->rules[i];
+      if (r->parent[0])
+        continue;
       if (strcmp(r->module, module) == 0 &&
           strcmp(r->state, state) == 0)
         apply_rule(&s, r);
@@ -1009,17 +1591,59 @@ Style style_resolve_module_only(const StyleSheet *ss, const char *module,
   Style s = {0};
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
+    if (r->parent[0])
+      continue;
     if (strcmp(r->module, module) == 0 && r->state[0] == '\0')
       apply_rule(&s, r);
   }
   if (state && state[0]) {
     for (int i = 0; i < ss->rule_count; i++) {
       const StyleRule *r = &ss->rules[i];
+      if (r->parent[0])
+        continue;
       if (strcmp(r->module, module) == 0 && strcmp(r->state, state) == 0)
         apply_rule(&s, r);
     }
   }
   return s;
+}
+
+Style style_resolve_scoped(const StyleSheet *ss, const char *parent,
+                           const char *module, const char *state) {
+  Style s = style_resolve_module_only(ss, module, state);
+  if (!parent || !parent[0])
+    return s;
+  // Plain rules first, then state rules, so "#p #m.state" beats "#p #m"
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < ss->rule_count; i++) {
+      const StyleRule *r = &ss->rules[i];
+      if (!r->parent[0] || strcmp(r->parent, parent) != 0 ||
+          strcmp(r->module, module) != 0)
+        continue;
+      if (pass == 0 ? r->state[0] == '\0'
+                    : (state && state[0] && strcmp(r->state, state) == 0))
+        apply_rule(&s, r);
+    }
+  }
+  return s;
+}
+
+void style_tooltip_font(const StyleSheet *ss, const char *parent, int *size,
+                        const char **family, const char **weight) {
+  if (!parent || !parent[0])
+    return;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (!r->parent[0] || strcmp(r->parent, parent) != 0 ||
+        strcmp(r->module, "tooltip") != 0)
+      continue;
+    if (r->tip_font_size)
+      *size = r->tip_font_size;
+    if (r->tip_font_family[0])
+      *family = r->tip_font_family;
+    if (r->tip_font_weight[0])
+      *weight = r->tip_font_weight;
+  }
 }
 
 // Map a CSS font-weight (keyword or number) to a fontconfig weight name.
@@ -1089,4 +1713,18 @@ int style_find_default_path(char *out, size_t outsz) {
     }
   }
   return -1;
+}
+
+Style style_resolve_state_only(const StyleSheet *ss, const char *module,
+                               const char *state) {
+  Style s = {0};
+  if (!state || !state[0])
+    return s;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (!r->parent[0] && strcmp(r->module, module) == 0 &&
+        strcmp(r->state, state) == 0)
+      apply_rule(&s, r);
+  }
+  return s;
 }

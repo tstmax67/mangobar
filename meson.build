@@ -26,6 +26,7 @@ deps = [
   dependency('gdk-pixbuf-2.0'),
   dependency('xkbregistry'),
   cc.find_library('rt'),
+  cc.find_library('m', required: false),
   cc.find_library('cjson'),
 ]
 
@@ -87,7 +88,8 @@ executable('mangobar',
     'rtconfig.c',
     'style.c',
     'tray.c',
-    'menu.c'
+    'menu.c',
+    'anim.c'
   ],
   dependencies: deps,
   install: true

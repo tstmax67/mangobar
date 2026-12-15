@@ -48,6 +48,7 @@
 #include "defaults.h"
 #include "rtconfig.h"
 #include "style.h"
+#include "anim.h"
 #include "tray.h"
 #include "wlr-layer-shell-unstable-v1-protocol.h"
 #include "xdg-output-unstable-v1-protocol.h"
@@ -226,20 +227,116 @@ static void cairo_rounded_rect(cairo_t *cr, double x, double y, double w,
   cairo_close_path(cr);
 }
 
+// Draw a per-side border inside the box x,y,w,h (border-box: the box size does
+// not change). bw = top,right,bottom,left widths; col = r,g,b,a per side.
+// Sides meet on diagonals like CSS; rad is the outer corner radius.
+static void border_ring_path(cairo_t *cr, double x, double y, double w,
+                             double h, double rad, double ix, double iy,
+                             double iw, double ih, double ir, bool inner) {
+  cairo_rounded_rect(cr, x, y, w, h, rad);
+  if (!inner)
+    return;
+  if (ir > iw / 2)
+    ir = iw / 2;
+  if (ir > ih / 2)
+    ir = ih / 2;
+  cairo_new_sub_path(cr);
+  cairo_move_to(cr, ix + ir, iy);
+  cairo_arc(cr, ix + iw - ir, iy + ir, ir, -M_PI_2, 0);
+  cairo_arc(cr, ix + iw - ir, iy + ih - ir, ir, 0, M_PI_2);
+  cairo_arc(cr, ix + ir, iy + ih - ir, ir, M_PI_2, M_PI);
+  cairo_arc(cr, ix + ir, iy + ir, ir, M_PI, 3 * M_PI_2);
+  cairo_close_path(cr);
+}
+
+static void draw_box_border(cairo_t *cr, double x, double y, double w,
+                            double h, double rad, const double bw[4],
+                            double col[4][4]) {
+  double t = bw[0], r = bw[1], b = bw[2], l = bw[3];
+  if (t <= 0 && r <= 0 && b <= 0 && l <= 0)
+    return;
+  double ix = x + l, iy = y + t, iw = w - l - r, ih = h - t - b;
+  bool inner = iw > 0 && ih > 0;
+  if (iw < 0)
+    iw = 0;
+  if (ih < 0)
+    ih = 0;
+  double mx = t;
+  if (r > mx)
+    mx = r;
+  if (b > mx)
+    mx = b;
+  if (l > mx)
+    mx = l;
+  double ir = rad - mx;
+  if (ir < 0)
+    ir = 0;
+  // All drawn sides share one color?
+  int f = 0;
+  while (f < 4 && bw[f] <= 0)
+    f++;
+  // One fill only when every side has the same width and color; otherwise
+  // each side is clipped to its own trapezoid (keeps corners clean when only
+  // some sides have a border).
+  bool same = true;
+  for (int i = 0; i < 4; i++)
+    if (bw[i] != bw[f] ||
+        memcmp(col[i], col[f], sizeof(double) * 4) != 0)
+      same = false;
+  cairo_save(cr);
+  cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+  if (same) {
+    border_ring_path(cr, x, y, w, h, rad, ix, iy, iw, ih, ir, inner);
+    cairo_set_source_rgba(cr, col[f][0], col[f][1], col[f][2], col[f][3]);
+    cairo_fill(cr);
+  } else {
+    // Each side is the ring clipped to its trapezoid (diagonal joins)
+    const double px[4][8] = {
+        {x, y, x + w, y, ix + iw, iy, ix, iy},                   // top
+        {x + w, y, x + w, y + h, ix + iw, iy + ih, ix + iw, iy}, // right
+        {x + w, y + h, x, y + h, ix, iy + ih, ix + iw, iy + ih}, // bottom
+        {x, y + h, x, y, ix, iy, ix, iy + ih}};                  // left
+    for (int i = 0; i < 4; i++) {
+      if (bw[i] <= 0)
+        continue;
+      cairo_save(cr);
+      cairo_new_path(cr);
+      cairo_move_to(cr, px[i][0], px[i][1]);
+      for (int k = 2; k < 8; k += 2)
+        cairo_line_to(cr, px[i][k], px[i][k + 1]);
+      cairo_close_path(cr);
+      cairo_clip(cr);
+      border_ring_path(cr, x, y, w, h, rad, ix, iy, iw, ih, ir, inner);
+      cairo_set_source_rgba(cr, col[i][0], col[i][1], col[i][2], col[i][3]);
+      cairo_fill(cr);
+      cairo_restore(cr);
+    }
+  }
+  cairo_restore(cr);
+}
+
+// Border of a module box from its resolved style; a side without a
+// border-color uses the text color.
+static void paint_module_border(cairo_t *cr, const ModuleStyle *st, double x,
+                                double y, double w, double h, double rad) {
+  double bw[4], col[4][4];
+  bool any = false;
+  for (int i = 0; i < 4; i++) {
+    bw[i] = st->border_w[i];
+    any |= bw[i] > 0;
+    const pixman_color_t *pc =
+        (st->border_c_set & (1u << i)) ? &st->border_c[i] : &st->fg;
+    pixman_color_to_doubles(pc, &col[i][0], &col[i][1], &col[i][2],
+                            &col[i][3]);
+  }
+  if (any)
+    draw_box_border(cr, x, y, w, h, rad, bw, col);
+}
+
 // ---------- Module style ----------
-typedef struct {
-  pixman_color_t fg, bg;
-  pixman_color_t gradient_end;
-  bool bg_gradient;
-  int gradient_dir; // 0=to bottom 1=to top 2=to left 3=to right
-  int pad_l, pad_r;
-  int margin_l, margin_r;
-  int radius; // -1=pill, >=0 explicit radius (0=square)
-  int min_width; // minimum module width
-  bool center; // center text (tag buttons)
-} ModuleStyle;
 
 static void apply_css_resolved(ModuleStyle *ms, Style s);
+static uint64_t now_ms(void);
 
 // Tag states: 0=active 1=occupied 2=urgent 3=empty 4=inactive
 // Per-profile module styles and bar geometry. The StyleSheet itself is shared
@@ -568,6 +665,7 @@ typedef struct Bar {
   double cpu_load;
   int hideclients;
   int hover_tag; // hovered tag index, -1 = none
+  char hover_module[64]; // hovered non-tag module ("#module:hover"), "" = none
   int battery_pct[MANGOBAR_MAX_BATTERIES];
   bool battery_present[MANGOBAR_MAX_BATTERIES];
   bool battery_on_ac[MANGOBAR_MAX_BATTERIES];
@@ -611,6 +709,8 @@ typedef struct Bar {
   bool buf_busy[MANGOBAR_BUF_POOL];
   int buf_next;
   BarBufTag buf_tag[MANGOBAR_BUF_POOL];
+  AnimState anim;
+  uint64_t anim_drawn_ms; // time of the last draw, paces animation frames
   struct wl_list link;
 } Bar;
 
@@ -1172,6 +1272,8 @@ static void paint_module(Bar *bar, const char *module, int tag,
       cairo_fill(bar_bg_cr);
       if (pat)
         cairo_pattern_destroy(pat);
+      paint_module_border(bar_bg_cr, st, x1, g_rt->bar_top, (double)(x2 - x1),
+                          (double)buf_h, rad);
     } else {
       uint32_t s = g_draw_scale > 0 ? g_draw_scale : 1;
       pixman_image_fill_boxes(
@@ -1180,11 +1282,15 @@ static void paint_module(Bar *bar, const char *module, int tag,
                             .y2 = (g_rt->bar_top + buf_h) * s});
     }
     uint32_t text_x = x1 + st->pad_l;
-    if (st->center) {
+    int align = st->text_align ? st->text_align : (st->center ? 2 : 1);
+    if (align != 1) {
       uint32_t body_w = x2 - x1;
-      uint32_t inner = body_w - st->pad_l - st->pad_r;
+      uint32_t inner = body_w > st->pad_l + st->pad_r
+                           ? body_w - st->pad_l - st->pad_r
+                           : 0;
       if (tw < inner)
-        text_x = x1 + st->pad_l + (inner - tw) / 2;
+        text_x = x1 + st->pad_l +
+                 (align == 2 ? (inner - tw) / 2 : (inner - tw));
     }
     draw_text(text, text_x, y, fg, fg_mask, NULL, &st->fg, NULL, max_x, buf_h);
   }
@@ -1655,14 +1761,48 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
   return n;
 }
 
+static void fit_text_width(const char *text, char *out, size_t outsz,
+                           uint32_t avail, uint32_t extra);
+
 static int build_module_entries(Bar *bar, const int *order, int count,
                                 ModuleEntry *ents, int max,
                                 char (*texts)[256], char (*names)[96],
                                 int *text_n, int *name_n) {
   int n = 0;
-  for (int i = 0; i < count && n < max; i++)
+  for (int i = 0; i < count && n < max; i++) {
+    int first = n;
     n += append_module_entries(bar, order[i], ents + n, max - n, texts, names,
                                text_n, name_n);
+    // "#module:hover": overlay the hover rules on the hovered module (only
+    // one module is hovered at a time, so one scratch style is enough).
+    if (bar->hover_module[0]) {
+      static ModuleStyle hover_st;
+      for (int j = first; j < n; j++) {
+        ModuleEntry *e = &ents[j];
+        if (e->is_tray || !e->st || !e->module ||
+            strcmp(e->module, bar->hover_module) != 0 ||
+            strcmp(e->module, "tags") == 0)
+          continue;
+        Style hs = style_resolve_state_only(&g_style_sheet, e->module, "hover");
+        hover_st = *e->st;
+        apply_css_resolved(&hover_st, hs);
+        e->st = &hover_st;
+      }
+    }
+    // CSS max-width: ellipsize the text so the module box (text + padding +
+    // margins) fits. Uses a spare text slot, so shared strings stay intact.
+    for (int j = first; j < n; j++) {
+      ModuleEntry *e = &ents[j];
+      if (e->is_tray || !e->st || e->st->max_width <= 0 || !e->text ||
+          !*e->text || *text_n >= MAX_MODULE_ENTRIES)
+        continue;
+      uint32_t extra = e->st->pad_l + e->st->pad_r + e->st->margin_l +
+                       e->st->margin_r;
+      char *dst = texts[(*text_n)++];
+      fit_text_width(e->text, dst, 256, (uint32_t)e->st->max_width, extra);
+      e->text = dst;
+    }
+  }
   return n;
 }
 
@@ -1775,6 +1915,9 @@ static void paint_tray_entry(Bar *bar, const ModuleEntry *e, const EntryGeom *g,
     cairo_fill(bar_bg_cr);
     if (pat)
       cairo_pattern_destroy(pat);
+    paint_module_border(bar_bg_cr, &g_rt->st_tray, tray_x1, g_rt->bar_top,
+                        (double)tray_body_w, (double)buf_h,
+                        module_radius(&g_rt->st_tray, buf_h));
   }
   uint32_t cur = tray_x1;
   int tpad = g_rt->st_tray.pad_l > 0 ? g_rt->st_tray.pad_l : g_cfg.tray_pad;
@@ -1812,6 +1955,16 @@ static uint64_t style_sig(const ModuleStyle *st) {
                       (uint64_t)(uint32_t)st->margin_r);
   h = hash_mix(h, ((uint64_t)(uint32_t)st->radius << 32) |
                       (uint64_t)(uint32_t)st->min_width);
+  h = hash_mix(h, (uint64_t)(uint32_t)st->max_width |
+                      ((uint64_t)(uint32_t)st->text_align << 32));
+  for (int i = 0; i < 4; i++) {
+    h = hash_mix(h, (uint64_t)(uint32_t)st->border_w[i] |
+                        ((uint64_t)((st->border_c_set >> i) & 1) << 32));
+    h = hash_mix(h, ((uint64_t)st->border_c[i].red << 48) |
+                        ((uint64_t)st->border_c[i].green << 32) |
+                        ((uint64_t)st->border_c[i].blue << 16) |
+                        st->border_c[i].alpha);
+  }
   return h;
 }
 
@@ -1933,6 +2086,27 @@ static void bar_clear_slots(Bar *bar) {
     bar->slots[i].raster = NULL;
   }
   bar->slot_n = 0;
+}
+
+// Swap each entry's style for its current transition/animation frame. Done
+// before layout so padding, margin and min-width animate too.
+static void animate_entries(Bar *bar, char group, ModuleEntry *ents, int n,
+                            ModuleStyle *frames, uint64_t now) {
+  for (int i = 0; i < n; i++) {
+    if (ents[i].is_tray || !ents[i].st)
+      continue;
+    int dup = 0; // e.g. two "clock" entries in one group
+    for (int k = 0; k < i; k++)
+      if (ents[k].tag == ents[i].tag && ents[k].module && ents[i].module &&
+          strcmp(ents[k].module, ents[i].module) == 0)
+        dup++;
+    char ident[112];
+    snprintf(ident, sizeof(ident), "%c:%s#%d.%d", group,
+             ents[i].module ? ents[i].module : "", ents[i].tag, dup);
+    anim_apply(&bar->anim, &g_style_sheet, ident, ents[i].st, (int)g_rt->bar_h,
+               now, &frames[i]);
+    ents[i].st = &frames[i];
+  }
 }
 
 static void bar_free_layers(Bar *bar) {
@@ -2100,6 +2274,13 @@ static void draw_bar(Bar *bar) {
   char fit_center[MAX_MODULE_ENTRIES][256];
   int laid_n = 0;
 
+  uint64_t now = now_ms();
+  bar->anim_drawn_ms = now;
+  anim_frame_begin(&bar->anim);
+  ModuleStyle right_frames[MAX_MODULE_ENTRIES];
+  ModuleStyle center_frames[MAX_MODULE_ENTRIES];
+  ModuleStyle left_frames[MAX_MODULE_ENTRIES];
+
   // --- Build right modules (width known before left/center layout) ---
   ModuleEntry right_ents[MAX_MODULE_ENTRIES];
   char right_texts[MAX_MODULE_ENTRIES][256];
@@ -2109,6 +2290,7 @@ static void draw_bar(Bar *bar) {
                                      right_ents, MAX_MODULE_ENTRIES,
                                      right_texts, right_names, &rtext_n,
                                      &rname_n);
+  animate_entries(bar, 'r', right_ents, right_n, right_frames, now);
 
   // Total right width (no separators between modules)
   uint32_t right_total_w = 0;
@@ -2132,6 +2314,7 @@ static void draw_bar(Bar *bar) {
       build_module_entries(bar, g_cfg.center_order, g_cfg.center_count,
                            center_ents, MAX_MODULE_ENTRIES, center_texts,
                            center_names, &ctext_n, &cname_n);
+  animate_entries(bar, 'c', center_ents, center_n, center_frames, now);
   uint32_t center_cw = 0;
   uint32_t center_title_w = 0;
   bool center_has_title = false;
@@ -2174,6 +2357,8 @@ static void draw_bar(Bar *bar) {
                                     scratch, MAX_MODULE_ENTRIES,
                                     scratch_texts, scratch_names, &stext_n,
                                     &sname_n);
+  animate_entries(bar, 'l', scratch, left_n, left_frames, now);
+  anim_frame_end(&bar->anim);
   // Fixed left modules keep their natural width; the window is flexible but
   // gets a small floor so it is squeezed instead of vanishing entirely.
   uint32_t fixed_left_w = 0;
@@ -2523,6 +2708,7 @@ static void bar_destroy_surface(Bar *bar) {
   bar_free_buffers(bar);
   bar->dirty.n = 0;
   bar->commit_pending = false;
+  memset(&bar->anim, 0, sizeof(bar->anim));
   if (bar->layer_surface) {
     zwlr_layer_surface_v1_destroy(bar->layer_surface);
     bar->layer_surface = NULL;
@@ -2691,6 +2877,7 @@ static void registry_global(void *data, struct wl_registry *registry,
     Bar *bar = calloc(1, sizeof(Bar));
     bar->registry_name = name;
     bar->hover_tag = -1;
+    bar->hover_module[0] = '\0';
     bar->active = false;
     bar->wl_output = wl_registry_bind(registry, name, &wl_output_interface, 2);
     wl_output_add_listener(bar->wl_output, &wl_output_listener, bar);
@@ -3373,6 +3560,10 @@ static void menu_activate_submenu_row(int row) {
 
 // 0 = menu font; >0 = tooltip font size; -1 = tooltip using the bar font size
 static int g_tip_font;
+static char g_tip_fam[128]; // tooltip font-family override ("" = none)
+static char g_tip_wt[32];   // tooltip font-weight override ("" = none)
+static int g_tip_align;     // tooltip text-align: 0/2 center-box, 1 left, 3 right
+static int g_tip_wrap;      // tooltip max text width in px (0 = no wrapping)
 
 // Build a Pango font from the fcft font string
 static PangoFontDescription *build_menu_font(void) {
@@ -3395,8 +3586,8 @@ static PangoFontDescription *build_menu_font(void) {
     p = p + strlen(p);
   }
   // #tooltip font-family overrides the family only (size/style stay)
-  if (g_tip_font != 0 && g_style_sheet.tooltip_font_family[0])
-    snprintf(fam, sizeof(fam), "%s", g_style_sheet.tooltip_font_family);
+  if (g_tip_font != 0 && g_tip_fam[0])
+    snprintf(fam, sizeof(fam), "%s", g_tip_fam);
   while (*p) {
     if (*p == ':')
       p++;
@@ -3427,8 +3618,8 @@ static PangoFontDescription *build_menu_font(void) {
   } else if (g_style_sheet.menu_font_size > 0)
     size = g_style_sheet.menu_font_size;
   const char *wt = g_style_sheet.font_weight;
-  if (g_tip_font != 0 && g_style_sheet.tooltip_font_weight[0]) {
-    wt = g_style_sheet.tooltip_font_weight; // explicit #tooltip weight wins
+  if (g_tip_font != 0 && g_tip_wt[0]) {
+    wt = g_tip_wt; // explicit #tooltip weight wins
     bold = false;
   }
   if (wt[0] && (strcasestr(wt, "bold") || atoi(wt) >= 600))
@@ -3449,6 +3640,14 @@ static void menu_draw_text(cairo_t *cr, const char *text, double x, double y,
   pango_layout_set_font_description(layout, fd);
   pango_font_description_free(fd);
   pango_layout_set_text(layout, text, -1);
+  if (g_tip_font != 0 && g_tip_wrap > 0) {
+    pango_layout_set_width(layout, g_tip_wrap * PANGO_SCALE);
+    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+  }
+  if (g_tip_font != 0 && g_tip_align)
+    pango_layout_set_alignment(layout, g_tip_align == 1   ? PANGO_ALIGN_LEFT
+                                       : g_tip_align == 3 ? PANGO_ALIGN_RIGHT
+                                                          : PANGO_ALIGN_CENTER);
   cairo_set_source_rgb(cr, r, g, b);
   cairo_move_to(cr, x, y);
   pango_cairo_show_layout(cr, layout);
@@ -4087,10 +4286,12 @@ typedef struct {
   struct zwlr_layer_surface_v1 *layer_surface;
   Bar *bar;
   char key[64];      // module (+tag) the tooltip belongs to
+  char module[64];   // module name, selects "#module #tooltip" rules
   char text[512];
   int x;             // anchor x (output-local, logical)
   uint32_t scale, width, height;
   int pad_l, pad_r;
+  int text_x;        // text origin (centered when min-width widens the box)
   uint64_t since;    // hover start; 0 = idle
   bool shown;
 } Tooltip;
@@ -4274,16 +4475,52 @@ static Style tooltip_style(void) {
   Style tt = style_resolve_module_only(&g_style_sheet, "tooltip", "");
   Style st = style_overlay(&base, &star);
   st = style_overlay(&st, &bar);
-  return style_overlay(&st, &tt);
+  st = style_overlay(&st, &tt);
+  // Per-module: "#cpu #tooltip" / "#cpu > #tooltip" (tags also answers to
+  // the #workspaces alias)
+  const char *scopes[2] = {!strcmp(tip.module, "tags") ? "workspaces" : "",
+                           tip.module};
+  for (int i = 0; i < 2; i++) {
+    if (!scopes[i][0])
+      continue;
+    Style sc = style_resolve_scoped(&g_style_sheet, scopes[i], "tooltip", "");
+    st = style_overlay(&st, &sc);
+  }
+  return st;
 }
 
 static void tooltip_font_begin(void) {
-  g_tip_font = g_style_sheet.tooltip_font_size > 0
-                   ? g_style_sheet.tooltip_font_size
-                   : -1;
+  int size = g_style_sheet.tooltip_font_size;
+  const char *fam = g_style_sheet.tooltip_font_family;
+  const char *wt = g_style_sheet.tooltip_font_weight;
+  const char *scopes[2] = {!strcmp(tip.module, "tags") ? "workspaces" : "",
+                           tip.module};
+  for (int i = 0; i < 2; i++) {
+    if (!scopes[i][0])
+      continue;
+    style_tooltip_font(&g_style_sheet, scopes[i], &size, &fam, &wt);
+  }
+  snprintf(g_tip_fam, sizeof(g_tip_fam), "%s", fam);
+  snprintf(g_tip_wt, sizeof(g_tip_wt), "%s", wt);
+  g_tip_font = size > 0 ? size : -1;
+  // max-width: wrap the text so box (text + padding) stays within it
+  Style ws = tooltip_style();
+  g_tip_align = ws.text_align_set ? ws.text_align : 0;
+  g_tip_wrap = 0;
+  if (ws.max_width_set && ws.max_width > 0) {
+    int pl = ws.padding_left_set ? ws.padding_left : MENU_PAD_H;
+    int pr = ws.padding_right_set ? ws.padding_right : MENU_PAD_H;
+    g_tip_wrap = ws.max_width - pl - pr;
+    if (g_tip_wrap < 1)
+      g_tip_wrap = 1;
+  }
 }
 
-static void tooltip_font_end(void) { g_tip_font = 0; }
+static void tooltip_font_end(void) {
+  g_tip_font = 0;
+  g_tip_wrap = 0;
+  g_tip_align = 0;
+}
 
 static void tooltip_draw(void) {
   int s = tip.scale;
@@ -4310,14 +4547,30 @@ static void tooltip_draw(void) {
   cairo_scale(cr, s, s);
   Style st = tooltip_style();
   double bg_r = 0.125, bg_g = 0.106, bg_b = 0.078, bg_a = 1.0;
-  double bd_r = 0.27, bd_g = 0.27, bd_b = 0.27;
+  double tbw[4], tbc[4][4]; // per-side border (default: 1px grey)
   double fg_r = 0.78, fg_g = 0.54, fg_b = 0.58;
   if (st.background_set) {
     argb_to_rgb(st.background, &bg_r, &bg_g, &bg_b);
     bg_a = (st.background & 0xff) / 255.0;
   }
-  if (st.border_color_set)
-    argb_to_rgb(st.border_color, &bd_r, &bd_g, &bd_b);
+  for (int i = 0; i < 4; i++) {
+    tbw[i] = (st.border_w_set & (1u << i)) ? st.border_w[i] : 1;
+    tbc[i][0] = tbc[i][1] = tbc[i][2] = 0.27;
+    tbc[i][3] = 1.0;
+    uint32_t bc = 0;
+    bool has = false;
+    if (st.border_c_set & (1u << i)) {
+      bc = st.border_c[i];
+      has = true;
+    } else if (st.border_color_set) {
+      bc = st.border_color;
+      has = true;
+    }
+    if (has) {
+      argb_to_rgb(bc, &tbc[i][0], &tbc[i][1], &tbc[i][2]);
+      tbc[i][3] = (bc & 0xff) / 255.0;
+    }
+  }
   if (st.color_set)
     argb_to_rgb(st.color, &fg_r, &fg_g, &fg_b);
   double w = tip.width, h = tip.height;
@@ -4328,19 +4581,12 @@ static void tooltip_draw(void) {
     rad = h / 2;
   if (rad > w / 2)
     rad = w / 2;
-  cairo_new_sub_path(cr);
-  cairo_arc(cr, w - rad - .5, rad + .5, rad, -M_PI / 2, 0);
-  cairo_arc(cr, w - rad - .5, h - rad - .5, rad, 0, M_PI / 2);
-  cairo_arc(cr, rad + .5, h - rad - .5, rad, M_PI / 2, M_PI);
-  cairo_arc(cr, rad + .5, rad + .5, rad, M_PI, 3 * M_PI / 2);
-  cairo_close_path(cr);
+  cairo_rounded_rect(cr, 0, 0, w, h, rad);
   cairo_set_source_rgba(cr, bg_r, bg_g, bg_b, bg_a);
-  cairo_fill_preserve(cr);
-  cairo_set_source_rgb(cr, bd_r, bd_g, bd_b);
-  cairo_set_line_width(cr, 1);
-  cairo_stroke(cr);
+  cairo_fill(cr);
+  draw_box_border(cr, 0, 0, w, h, rad, tbw, tbc);
   tooltip_font_begin();
-  menu_draw_text(cr, tip.text, tip.pad_l, MENU_PAD_V, fg_r, fg_g, fg_b);
+  menu_draw_text(cr, tip.text, tip.text_x, MENU_PAD_V, fg_r, fg_g, fg_b);
   tooltip_font_end();
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
@@ -4380,12 +4626,16 @@ static void tooltip_show(void) {
   PangoLayout *l = pango_cairo_create_layout(cr);
   tooltip_font_begin();
   PangoFontDescription *fd = build_menu_font();
-  tooltip_font_end();
   pango_layout_set_font_description(l, fd);
   pango_font_description_free(fd);
   pango_layout_set_text(l, tip.text, -1);
+  if (g_tip_wrap > 0) {
+    pango_layout_set_width(l, g_tip_wrap * PANGO_SCALE);
+    pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
+  }
   int tw, th;
   pango_layout_get_pixel_size(l, &tw, &th);
+  tooltip_font_end();
   g_object_unref(l);
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
@@ -4393,6 +4643,16 @@ static void tooltip_show(void) {
   tip.pad_l = pst.padding_left_set ? pst.padding_left : MENU_PAD_H;
   tip.pad_r = pst.padding_right_set ? pst.padding_right : MENU_PAD_H;
   tip.width = tw + tip.pad_l + tip.pad_r;
+  tip.text_x = tip.pad_l;
+  if (pst.min_width_set && pst.min_width > (int)tip.width) {
+    // min-width widens the box; text-align places the text (default centered)
+    int extra = pst.min_width - (int)tip.width;
+    tip.text_x = tip.pad_l + (pst.text_align == 1 && pst.text_align_set ? 0
+                              : pst.text_align == 3 && pst.text_align_set
+                                  ? extra
+                                  : extra / 2);
+    tip.width = pst.min_width;
+  }
   tip.height = th + MENU_PAD_V * 2;
   int bar_h = bar->logical_h ? (int)bar->logical_h : (int)(bar->height / tip.scale);
   int ml = tip.x - (int)tip.width / 2;
@@ -4425,6 +4685,7 @@ static void tooltip_show(void) {
 // Called on pointer motion over the bar: tracks the hovered module.
 static void tooltip_motion(Bar *bar, double x) {
   char key[64] = "";
+  char mod[64] = "";
   char text[512] = "";
   int cx = 0;
   if (bar && !popup.open) {
@@ -4432,6 +4693,7 @@ static void tooltip_motion(Bar *bar, double x) {
       const Hotspot *h = &bar->hotspots[i];
       if (x >= h->x1 && x < h->x2) {
         snprintf(key, sizeof(key), "%s#%d", h->module, h->tag);
+        snprintf(mod, sizeof(mod), "%s", h->module);
         if (tooltip_text(bar, h, text, sizeof(text)))
           cx = (int)((h->x1 + h->x2) / 2);
         else
@@ -4449,6 +4711,7 @@ static void tooltip_motion(Bar *bar, double x) {
           snprintf(th.text, sizeof(th.text), "%s", id);
           if (tooltip_text(bar, &th, text, sizeof(text))) {
             snprintf(key, sizeof(key), "tray#%s", id);
+            snprintf(mod, sizeof(mod), "tray");
             cx = (int)((h->x1 + h->x2) / 2);
           }
           break;
@@ -4467,6 +4730,7 @@ static void tooltip_motion(Bar *bar, double x) {
   tooltip_hide();
   tip.bar = bar;
   tip.x = cx;
+  snprintf(tip.module, sizeof(tip.module), "%s", mod);
   snprintf(tip.key, sizeof(tip.key), "%s", key);
   snprintf(tip.text, sizeof(tip.text), "%s", text);
   tip.since = now_ms();
@@ -4569,6 +4833,7 @@ static void wl_pointer_leave(void *data, struct wl_pointer *wl_pointer,
   tooltip_hide();
   if (pointer_bar) {
     pointer_bar->hover_tag = -1;
+    pointer_bar->hover_module[0] = '\0';
     pointer_bar->redraw = true;
   }
   pointer_bar = NULL;
@@ -4591,6 +4856,21 @@ static void wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
     }
     if (hover != pointer_bar->hover_tag) {
       pointer_bar->hover_tag = hover;
+      pointer_bar->redraw = true;
+    }
+    // Any other module under the pointer, for "#module:hover"
+    char hm[64] = "";
+    for (int i = 0; i < pointer_bar->hotspot_count; i++) {
+      const Hotspot *h = &pointer_bar->hotspots[i];
+      if (pointer_x >= h->x1 && pointer_x < h->x2) {
+        if (strcmp(h->module, "tags") != 0)
+          snprintf(hm, sizeof(hm), "%s", h->module);
+        break;
+      }
+    }
+    if (strcmp(hm, pointer_bar->hover_module) != 0) {
+      snprintf(pointer_bar->hover_module, sizeof(pointer_bar->hover_module),
+               "%s", hm);
       pointer_bar->redraw = true;
     }
   }
@@ -5956,6 +6236,12 @@ static void event_loop() {
           timeout = 15;
         break;
       }
+      // ~60 fps while a transition or animation is running.
+      wl_list_for_each(wb, &bar_list, link) if (wb->anim.running) {
+        if (timeout > 16)
+          timeout = 16;
+        break;
+      }
     }
 
     // Canonical libwayland read pattern: prepare, poll, read, dispatch.
@@ -6133,6 +6419,8 @@ static void event_loop() {
     }
     Bar *b;
     wl_list_for_each(b, &bar_list, link) {
+      if (b->anim.running && now_ms() - b->anim_drawn_ms >= 16)
+        b->redraw = true;
       if (b->redraw && b->configured) {
         b->redraw = false;
         draw_bar(b);
@@ -6163,6 +6451,22 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
     ms->radius = s.radius;
   if (s.min_width_set)
     ms->min_width = s.min_width;
+  if (s.max_width_set)
+    ms->max_width = s.max_width;
+  for (int i = 0; i < 4; i++) {
+    if (s.border_w_set & (1u << i))
+      ms->border_w[i] = s.border_w[i];
+    if (s.border_c_set & (1u << i)) {
+      hex_to_pixman(s.border_c[i], &ms->border_c[i]);
+      ms->border_c_set |= (unsigned char)(1u << i);
+    }
+  }
+  if (s.text_align_set)
+    ms->text_align = s.text_align;
+  if (s.transition_set)
+    ms->transition = s.transition;
+  if (s.animation_set)
+    ms->animation = s.animation;
 }
 
 static void apply_css(ModuleStyle *ms, const char *module, const char *state) {
@@ -6650,6 +6954,7 @@ static void reload_all(bool do_cfg, bool do_css) {
         if (op->config.tag_count != np->config.tag_count)
           bar->tag_count = np->config.tag_count;
         bar_clear_slots(bar);
+        memset(&bar->anim, 0, sizeof(bar->anim));
         bar->paint_all = true;
         bar->redraw = true;
       }
