@@ -26,7 +26,7 @@ enum MangoModule {
   M_CPU,
   M_MEM,
   M_BRIGHTNESS,
-  M_VOLUME,
+  M_WIREPLUMBER,
   M_CLOCK_TIME,
   M_CLOCK_DATE,
   M_KEYMODE,
@@ -47,6 +47,25 @@ typedef struct {
   uint64_t last_run_ms;
   bool enabled;
 } MangoCustomModule;
+
+// Icon sets for the wireplumber module's "format-icons" (each is a level array)
+typedef enum {
+  WPI_HEADPHONE,
+  WPI_SPEAKER,
+  WPI_BT_EARPHONE,
+  WPI_BT_SPEAKER,
+  WPI_DEFAULT,
+  WPI_COUNT
+} WpIconKind;
+
+// At most this many level icons are kept per "format-icons" entry; extra
+// icons in the config are ignored.
+#define WPI_MAX_LEVEL_ICONS 5
+
+typedef struct {
+  char icons[WPI_MAX_LEVEL_ICONS][16];
+  int count;
+} IconSet;
 
 // Per-instance battery module ("battery" + "battery#<device>")
 typedef struct {
@@ -115,10 +134,14 @@ typedef struct {
   char brightness_dev[64];
   char brightness_fmt[64];
   double brightness_scroll_step; // percentage points per scroll tick
-  char volume_fmt[64];
-  char volume_fmt_muted[64];
-  double volume_scroll_step; // percentage points per scroll tick
-  double volume_max;         // percentage
+  char wireplumber_fmt[64];
+  char wireplumber_fmt_muted[64]; // empty = reuse wireplumber_fmt
+  char wireplumber_fmt_disconnected[64]; // empty = reuse wireplumber_fmt
+  bool wireplumber_default_icons_set; // "format-icons" has its own "default"
+  char wireplumber_tooltip_muted[256];        // empty = reuse tooltip-format
+  char wireplumber_tooltip_disconnected[256]; // empty = reuse tooltip-format
+  double wireplumber_scroll_step; // percentage points per scroll tick
+  double wireplumber_max;         // percentage
   char layout_format[64];
   char title_format[128];
   char cpu_format[64];
@@ -141,10 +164,9 @@ typedef struct {
   int battery_count;
   char brightness_icons[MANGOBAR_MAX_ICONS][16];
   int brightness_icon_count;
-  char volume_icons[MANGOBAR_MAX_ICONS][16];
-  int volume_icon_count;
-  char volume_muted_icon[16];
-  char volume_bt_icon[16];
+  IconSet wireplumber_format_icons[WPI_COUNT];
+  char wireplumber_muted_icon[16];
+  char wireplumber_bt_icon[16];
   int left_order[MANGOBAR_MAX_MODULES];
   int left_count;
   int center_order[MANGOBAR_MAX_MODULES];

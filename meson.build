@@ -20,7 +20,7 @@ deps = [
   dependency('cairo'),
   dependency('pango'),
   dependency('pangocairo'),
-  dependency('libpulse'),
+  dependency('wireplumber-0.5'),
   sdbus_dep,
   dependency('libudev'),
   dependency('gdk-pixbuf-2.0'),

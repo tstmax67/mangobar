@@ -17,10 +17,9 @@ Libraries:
 | `fcft`, `tllist` | Font rendering |
 | `pixman`, `cairo` | 2D drawing |
 | `pango` | Text layout |
-| `libpulse` | PulseAudio volume module |
+| `wireplumber` (libwireplumber) | WirePlumber volume module |
 | `systemd-libs` | sd-bus (tray DBus) |
 | `gdk-pixbuf2` | Tray icon decoding |
-| `alsa-lib` | ALSA fallback for volume |
 
 ### Arch
 
@@ -35,7 +34,7 @@ yay -S mangobar-git
 ```sh
 sudo apt install meson ninja-build libcjson-dev libwayland-dev \
   wayland-protocols libfcft-dev libpixman-1-dev libcairo2-dev \
-  libpango1.0-dev libpulse-dev libtllist-dev libsystemd-dev libgdk-pixbuf-2.0-dev \
+  libpango1.0-dev libwireplumber-0.5-dev libtllist-dev libsystemd-dev libgdk-pixbuf-2.0-dev \
   libasound2-dev pkg-config
 ```
 

@@ -21,7 +21,12 @@
 #include <limits.h>
 #include <sys/inotify.h>
 #include <pthread.h>
-#include <pulse/pulseaudio.h>
+// libwireplumber's module.h has a stray ';' after G_DECLARE_FINAL_TYPE, which
+// -Wpedantic reports; it is not ours to fix.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#include <wp/wp.h>
+#pragma GCC diagnostic pop
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -91,8 +96,8 @@ static const uint32_t mem_fg_color_hex = 0xC68A93FF;
 static const uint32_t mem_bg_color_hex = 0x201B14FF;
 static const uint32_t brightness_fg_color_hex = 0xC68A93FF;
 static const uint32_t brightness_bg_color_hex = 0x201B14FF;
-static const uint32_t volume_fg_color_hex = 0xC68A93FF;
-static const uint32_t volume_bg_color_hex = 0x201B14FF;
+static const uint32_t wireplumber_fg_color_hex = 0xC68A93FF;
+static const uint32_t wireplumber_bg_color_hex = 0x201B14FF;
 static const uint32_t clock_fg_color_hex = 0xC68A93FF;
 static const uint32_t clock_bg_color_hex = 0x201B14FF;
 static const uint32_t keymode_fg_color_hex = 0xC68A93FF;
@@ -351,7 +356,8 @@ typedef struct {
   ModuleStyle st_network, st_network_connected, st_network_wifi;
   ModuleStyle st_network_ethernet, st_network_disconnected;
   ModuleStyle st_hide_clients, st_battery;
-  ModuleStyle st_brightness, st_volume;
+  ModuleStyle st_brightness, st_wireplumber, st_wireplumber_muted;
+  ModuleStyle st_wireplumber_disconnected;
   ModuleStyle st_keymode, st_keyboardlayout;
   ModuleStyle st_custom[MANGOBAR_MAX_CUSTOM];
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
@@ -461,8 +467,42 @@ static const char *level_icon(const char icons[][16], int count, int pct) {
   return icons[idx];
 }
 
+// Detected class of the active sink (see wpa_refresh)
+enum { WPA_KIND_OTHER = 0, WPA_KIND_HEADPHONE, WPA_KIND_SPEAKER };
+
+// Pick the "format-icons" level icon for the active sink. `kind` is the
+// detected device class (WPA_KIND_*); sets missing from the config fall back
+// to "default".
+static const char *wireplumber_level_icon(bool bt, int kind, int pct) {
+  int k = WPI_DEFAULT;
+  if (bt) {
+    if (kind == WPA_KIND_HEADPHONE)
+      k = WPI_BT_EARPHONE;
+    else if (kind == WPA_KIND_SPEAKER)
+      k = WPI_BT_SPEAKER;
+  } else {
+    if (kind == WPA_KIND_HEADPHONE)
+      k = WPI_HEADPHONE;
+    else if (kind == WPA_KIND_SPEAKER)
+      k = WPI_SPEAKER;
+  }
+  const IconSet *set = &g_cfg.wireplumber_format_icons[k];
+  if (set->count <= 0)
+    set = &g_cfg.wireplumber_format_icons[WPI_DEFAULT];
+  return level_icon(set->icons, set->count, pct);
+}
+
+// {icon} while disconnected: the "default" entry of "format-icons" as set in
+// the config (lowest level), or nothing when the config does not set it (the
+// built-in default icons are not used here).
+static const char *wireplumber_disconnected_icon(void) {
+  const IconSet *set = &g_cfg.wireplumber_format_icons[WPI_DEFAULT];
+  return g_cfg.wireplumber_default_icons_set && set->count > 0 ? set->icons[0]
+                                                               : "";
+}
+
 // Volume format: {volume}/{percent}/{icon} plus {bt} (bluetooth sink)
-static void format_volume(const char *fmt, int pct, const char *icon,
+static void format_wireplumber(const char *fmt, int pct, const char *icon,
                           const char *bt, char *out, size_t outsz) {
   char p[16];
   snprintf(p, sizeof(p), "%d", pct);
@@ -670,9 +710,11 @@ typedef struct Bar {
   bool battery_present[MANGOBAR_MAX_BATTERIES];
   bool battery_on_ac[MANGOBAR_MAX_BATTERIES];
   char battery_status[MANGOBAR_MAX_BATTERIES][16];
-  bool volume_bt;
-  int brightness_pct, volume_pct;
-  bool volume_muted;
+  bool wireplumber_bt;
+  int wireplumber_kind;
+  int brightness_pct, wireplumber_pct;
+  bool wireplumber_muted;
+  bool wireplumber_available; // false while WirePlumber/default sink is missing
   char time_str[16];
   uint8_t alt_on[MANGOBAR_MAX_ALTS];
   char net_ifname[64];
@@ -859,34 +901,30 @@ static void touch_state_reset(void) {
   memset(&touch_state, 0, sizeof(touch_state));
 }
 
-// Persistent PulseAudio context: volume changes arrive via subscription
-static pa_mainloop *pa_ml;
-static pa_context *pa_ctx;
-static atomic_int pa_pct = -1;
-static atomic_int pa_muted = -1;
-static atomic_int pa_sink_bt;
-static atomic_int pa_source_bt;
-static atomic_bool pa_dirty;
-static int pulse_event_fd = -1;
-static pthread_t pulse_thread;
-static atomic_bool pa_running;
-
-typedef struct {
-  int direction; // +1 = up, -1 = down
-  double step;
-  double max_pct;
-} PulseScrollRequest;
-
-#define PULSE_SCROLL_QUEUE_MAX 64
-static PulseScrollRequest pulse_scroll_queue[PULSE_SCROLL_QUEUE_MAX];
-static int pulse_scroll_head;
-static int pulse_scroll_tail;
-static pthread_mutex_t pulse_scroll_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-// The PulseAudio callback and queue consumers both run on pulse_thread.
-static pa_cvolume pulse_sink_volume;
-static uint32_t pulse_sink_index;
-static bool pulse_sink_volume_valid;
+// Persistent WirePlumber (native API) client on its own GLib thread: volume
+// and mute changes arrive through the mixer-api "changed" signal.
+static atomic_int wpa_pct = -1;
+static atomic_int wpa_muted = -1;
+static atomic_int wpa_sink_bt;
+static atomic_int wpa_sink_kind; // WPA_KIND_*
+static atomic_bool wpa_available; // connected and a default sink is known
+static atomic_bool wpa_dirty;
+static int wpa_event_fd = -1;
+static pthread_t wpa_thread;
+static bool wpa_thread_started;
+static GMainContext *wpa_ctx;
+static GMainLoop *wpa_loop;
+// Everything below is only touched from wpa_thread.
+static WpCore *wpa_core;
+static WpObjectManager *wpa_om;
+static WpPlugin *wpa_mixer, *wpa_defnodes;
+static int wpa_pending;
+static guint wpa_node_id = G_MAXUINT32;
+// Recovery timers (wpa_thread only): a pending full reconnect, and the
+// watchdog that retries while no default sink is known.
+static guint wpa_reconnect_src;
+static guint wpa_recover_src;
+static int wpa_recover_tries;
 
 // udev backlight monitor: external brightness changes
 static struct udev *g_udev;
@@ -1722,28 +1760,50 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                                 .module = "brightness", .tag = -1};
     }
     break;
-  case M_VOLUME:
+  case M_WIREPLUMBER:
     {
-      int ai = alt_index("volume");
+      int ai = alt_index("wireplumber");
       const char *fmt;
       const char *icon;
-      if (ai >= 0 && bar->alt_on[ai]) {
+      if (!bar->wireplumber_available) {
+        // WirePlumber not running / no default sink: dedicated format+icon.
+        fmt = g_cfg.wireplumber_fmt_disconnected[0]
+                  ? g_cfg.wireplumber_fmt_disconnected
+                  : g_cfg.wireplumber_fmt;
+        icon = wireplumber_disconnected_icon();
+      } else if (ai >= 0 && bar->alt_on[ai]) {
         fmt = g_cfg.alts[ai].fmt;
-        icon = level_icon(g_cfg.volume_icons, g_cfg.volume_icon_count,
-                          bar->volume_pct);
-      } else if (bar->volume_muted) {
-        fmt = g_cfg.volume_fmt_muted;
-        icon = g_cfg.volume_muted_icon;
+        icon = wireplumber_level_icon(bar->wireplumber_bt,
+                                      bar->wireplumber_kind,
+                                      bar->wireplumber_pct);
+      } else if (bar->wireplumber_muted) {
+        fmt = g_cfg.wireplumber_fmt_muted[0] ? g_cfg.wireplumber_fmt_muted
+                                             : g_cfg.wireplumber_fmt;
+        icon = g_cfg.wireplumber_muted_icon;
       } else {
-        fmt = g_cfg.volume_fmt;
-        icon = level_icon(g_cfg.volume_icons, g_cfg.volume_icon_count,
-                          bar->volume_pct);
+        fmt = g_cfg.wireplumber_fmt;
+        icon = wireplumber_level_icon(bar->wireplumber_bt,
+                                      bar->wireplumber_kind,
+                                      bar->wireplumber_pct);
       }
       dst = texts[(*text_n)++];
-      format_volume(fmt, bar->volume_pct, icon,
-                    bar->volume_bt ? g_cfg.volume_bt_icon : "", dst, 256);
-      ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_volume,
-                                .module = "volume", .tag = -1};
+      format_wireplumber(fmt, bar->wireplumber_pct, icon,
+                    bar->wireplumber_bt ? g_cfg.wireplumber_bt_icon : "", dst, 256);
+      // Nothing to show: keep the module visible with a blank (a truly empty
+      // text would hide it).
+      if (!dst[0])
+        snprintf(dst, 256, " ");
+      ents[n++] = (ModuleEntry){
+          .text = dst,
+          .st = !bar->wireplumber_available
+                    ? &g_rt->st_wireplumber_disconnected
+                    : bar->wireplumber_muted ? &g_rt->st_wireplumber_muted
+                                             : &g_rt->st_wireplumber,
+          .module = "wireplumber",
+          .tag = -1,
+          .hover_states = {!bar->wireplumber_available ? "disconnected"
+                           : bar->wireplumber_muted    ? "muted"
+                                                       : NULL}};
     }
     break;
   case M_CLOCK_TIME:
@@ -3375,7 +3435,9 @@ static bool scroll_debounced(const char *module) {
 }
 
 static void adjust_brightness_scroll(Bar *bar, int direction);
-static void adjust_volume_scroll(Bar *bar, int direction);
+static void adjust_wireplumber_scroll(Bar *bar, int direction);
+static void toggle_wireplumber_mute(void);
+static void switch_wireplumber_output(void);
 
 static void handle_module_action(Bar *bar, const char *module, int tag,
                                  uint32_t button) {
@@ -3400,8 +3462,8 @@ static void handle_module_action(Bar *bar, const char *module, int tag,
     int direction = button == 4 ? 1 : -1;
     if (strcmp(module, "brightness") == 0)
       adjust_brightness_scroll(bar, direction);
-    else if (strcmp(module, "volume") == 0)
-      adjust_volume_scroll(bar, direction);
+    else if (strcmp(module, "wireplumber") == 0)
+      adjust_wireplumber_scroll(bar, direction);
     return;
   }
   if (!ma)
@@ -3450,13 +3512,21 @@ static void handle_module_action(Bar *bar, const char *module, int tag,
       return;
     }
   }
+  if (strcmp(cmd, "@mute") == 0) {
+    toggle_wireplumber_mute();
+    return;
+  }
+  if (strcmp(cmd, "@switch") == 0) {
+    switch_wireplumber_output();
+    return;
+  }
   if (strncmp(cmd, "@ipc:", 5) == 0) {
     ipc_send_command("%s\n", cmd + 5);
     return;
   }
   run_command(cmd);
   // Refresh immediately after brightness/volume changes
-  if (strcmp(module, "brightness") == 0 || strcmp(module, "volume") == 0)
+  if (strcmp(module, "brightness") == 0 || strcmp(module, "wireplumber") == 0)
     sys_refresh = true;
 }
 
@@ -4518,16 +4588,25 @@ static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
       return false;
     format_int(fmt, bar->brightness_pct, level_icon(g_cfg.brightness_icons,
                g_cfg.brightness_icon_count, bar->brightness_pct), out, n);
-  } else if (!strcmp(m, "volume")) {
+  } else if (!strcmp(m, "wireplumber")) {
+    // State-specific tooltip, falling back to "tooltip-format".
+    const char *sfmt = !bar->wireplumber_available
+                           ? g_cfg.wireplumber_tooltip_disconnected
+                       : bar->wireplumber_muted ? g_cfg.wireplumber_tooltip_muted
+                                                : "";
+    if (sfmt[0])
+      fmt = sfmt;
     if (!fmt)
       return false;
-    const char *icon = bar->volume_muted
-                           ? g_cfg.volume_muted_icon
-                           : level_icon(g_cfg.volume_icons,
-                                        g_cfg.volume_icon_count,
-                                        bar->volume_pct);
-    format_volume(fmt, bar->volume_pct, icon,
-                  bar->volume_bt ? g_cfg.volume_bt_icon : "", out, n);
+    const char *icon = !bar->wireplumber_available
+                           ? wireplumber_disconnected_icon()
+                       : bar->wireplumber_muted
+                           ? g_cfg.wireplumber_muted_icon
+                           : wireplumber_level_icon(bar->wireplumber_bt,
+                                                    bar->wireplumber_kind,
+                                                    bar->wireplumber_pct);
+    format_wireplumber(fmt, bar->wireplumber_pct, icon,
+                  bar->wireplumber_bt ? g_cfg.wireplumber_bt_icon : "", out, n);
   } else if (!strcmp(m, "layout")) {
     if (!fmt)
       return false;
@@ -5702,240 +5781,698 @@ static void update_network(void) {
   last_sec = now;
 }
 
-// PulseAudio sink callback: cache percent and mute state
-static void pulse_sink_cb(pa_context *c, const pa_sink_info *i, int eol,
-                          void *userdata) {
-  if (!i)
-    return;
-  pa_volume_t avg = pa_cvolume_avg(&i->volume);
-  int pct = (int)(((uint64_t)avg * 100 + PA_VOLUME_NORM / 2) /
-                  PA_VOLUME_NORM);
-  atomic_store(&pa_pct, pct < 0 ? 0 : pct);
-  pulse_sink_volume = i->volume;
-  pulse_sink_index = i->index;
-  pulse_sink_volume_valid =
-      pa_cvolume_valid(&pulse_sink_volume) && pulse_sink_volume.channels > 0;
-  atomic_store(&pa_muted, i->mute ? 1 : 0);
-  int bt = 0;
-  const char *api = i->proplist ? pa_proplist_gets(i->proplist, "device.api")
-                                : NULL;
-  if ((api && strstr(api, "bluez")) ||
-      (i->name && strstr(i->name, "bluez")))
-    bt = 1;
-  atomic_store(&pa_sink_bt, bt);
-  atomic_store(&pa_dirty, true);
-  IPC_LOG("[pulse] sink pct=%d muted=%d bt=%d\n", atomic_load(&pa_pct),
-          atomic_load(&pa_muted), bt);
-  if (pulse_event_fd >= 0) {
+// ---------- WirePlumber (native API) ----------
+
+static void wpa_notify(void) {
+  if (wpa_event_fd >= 0) {
     uint64_t one = 1;
-    ssize_t wr = write(pulse_event_fd, &one, sizeof(one));
+    ssize_t wr = write(wpa_event_fd, &one, sizeof(one));
     (void)wr;
   }
 }
 
-// Source callback: track whether the active input is bluetooth
-static void pulse_source_cb(pa_context *c, const pa_source_info *i, int eol,
-                            void *userdata) {
-  if (!i)
-    return;
-  int bt = 0;
-  const char *api = i->proplist ? pa_proplist_gets(i->proplist, "device.api")
-                                : NULL;
-  if ((api && strstr(api, "bluez")) ||
-      (i->name && strstr(i->name, "bluez")))
-    bt = 1;
-  atomic_store(&pa_source_bt, bt);
-  IPC_LOG("[pulse] source bt=%d\n", bt);
+static gboolean wpa_get_volume(guint id, double *vol, gboolean *mute) {
+  GVariant *v = NULL;
+  *vol = 0;
+  *mute = FALSE;
+  g_signal_emit_by_name(wpa_mixer, "get-volume", id, &v);
+  if (!v)
+    return FALSE;
+  g_variant_lookup(v, "volume", "d", vol);
+  g_variant_lookup(v, "mute", "b", mute);
+  g_variant_unref(v);
+  return TRUE;
 }
 
-static void pulse_query(void) {
-  if (!pa_ctx || pa_context_get_state(pa_ctx) != PA_CONTEXT_READY)
-    return;
-  pa_operation *op =
-      pa_context_get_sink_info_by_name(pa_ctx, NULL, pulse_sink_cb, NULL);
-  if (op)
-    pa_operation_unref(op);
-  op = pa_context_get_source_info_by_name(pa_ctx, NULL, pulse_source_cb, NULL);
-  if (op)
-    pa_operation_unref(op);
+// Map a port/route name or a device form-factor/icon-name to a WPA_KIND_*.
+// e.g. "analog-output-headphones", "headset-output", "audio-headphones",
+// "speaker-output", "analog-output-speaker", "headphone", "hifi".
+static int wpa_classify(const char *s) {
+  if (!s || !*s)
+    return WPA_KIND_OTHER;
+  if (strcasestr(s, "headphone") || strcasestr(s, "headset") ||
+      strcasestr(s, "earphone") || strcasestr(s, "earbud") ||
+      strcasestr(s, "hands-free") || strcasestr(s, "handsfree"))
+    return WPA_KIND_HEADPHONE;
+  if (strcasestr(s, "speaker") || strcasestr(s, "hifi"))
+    return WPA_KIND_SPEAKER;
+  return WPA_KIND_OTHER;
 }
 
-static void pulse_state_cb(pa_context *c, void *userdata) {
-  IPC_LOG("[pulse] state=%d\n", pa_context_get_state(c));
-  if (pa_context_get_state(c) == PA_CONTEXT_READY) {
-    pa_context_subscribe(c,
-                         PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE,
-                         NULL, NULL);
-    pulse_query();
-  }
-}
-
-static void pulse_subscribe_cb(pa_context *c,
-                               pa_subscription_event_type_t t, uint32_t idx,
-                               void *userdata) {
-  IPC_LOG("[pulse] event type=%u\n", t);
-  if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SINK ||
-      (t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SOURCE)
-    pulse_query();
-}
-
-// Recreate the context so a restarted audio server is picked up.
-static void pulse_reconnect(void) {
-  if (!pa_ml)
-    return;
-  atomic_store(&pa_pct, -1);
-  atomic_store(&pa_muted, -1);
-  atomic_store(&pa_sink_bt, 0);
-  atomic_store(&pa_source_bt, 0);
-  pulse_sink_volume_valid = false;
-  if (pa_ctx) {
-    pa_context_disconnect(pa_ctx);
-    pa_context_unref(pa_ctx);
-  }
-  pa_ctx = pa_context_new(pa_mainloop_get_api(pa_ml), "mangobar");
-  if (!pa_ctx)
-    return;
-  pa_context_set_state_callback(pa_ctx, pulse_state_cb, NULL);
-  pa_context_set_subscribe_callback(pa_ctx, pulse_subscribe_cb, NULL);
-  pa_context_connect(pa_ctx, NULL, PA_CONTEXT_NOFLAGS, NULL);
-}
-
-static void pulse_apply_scroll_requests(void) {
-  if (!pa_ctx || pa_context_get_state(pa_ctx) != PA_CONTEXT_READY ||
-      !pulse_sink_volume_valid)
-    return;
-
-  for (;;) {
-    PulseScrollRequest req;
-    pthread_mutex_lock(&pulse_scroll_mutex);
-    if (pulse_scroll_head == pulse_scroll_tail) {
-      pthread_mutex_unlock(&pulse_scroll_mutex);
-      break;
-    }
-    req = pulse_scroll_queue[pulse_scroll_head];
-    pulse_scroll_head = (pulse_scroll_head + 1) % PULSE_SCROLL_QUEUE_MAX;
-    pthread_mutex_unlock(&pulse_scroll_mutex);
-
-    if (req.step <= 0.0 || !isfinite(req.step) || !isfinite(req.max_pct))
-      continue;
-
-    double ui_max_pct =
-        (double)PA_VOLUME_UI_MAX * 100.0 / (double)PA_VOLUME_NORM;
-    double max_pct = req.max_pct < 0.0 ? 0.0 : req.max_pct;
-    if (max_pct > ui_max_pct)
-      max_pct = ui_max_pct;
-    if (req.step > ui_max_pct)
-      req.step = ui_max_pct;
-
-    pa_volume_t max_volume =
-        (pa_volume_t)llround(max_pct * PA_VOLUME_NORM / 100.0);
-    int64_t delta =
-        llround(req.step * (double)PA_VOLUME_NORM / 100.0);
-    if (delta < 1)
-      delta = 1;
-
-    pa_cvolume next = pulse_sink_volume;
-    for (uint8_t ch = 0; ch < next.channels; ch++) {
-      int64_t value = next.values[ch];
-      if (req.direction > 0) {
-        value += delta;
-        if (value > max_volume)
-          value = max_volume;
-      } else {
-        value -= delta;
+// The active output port of the sink's device (what `audio.nu`-style port
+// switching changes): look up the node's device, read its "Route" param and
+// pick the entry whose "device" index is the node's card.profile.device.
+static int wpa_route_kind(WpPipewireObject *node) {
+  const char *dev_s = wp_pipewire_object_get_property(node, "device.id");
+  const char *cpd_s = wp_pipewire_object_get_property(node, "card.profile.device");
+  if (!dev_s || !cpd_s)
+    return WPA_KIND_OTHER;
+  guint dev_id = (guint)strtoul(dev_s, NULL, 10);
+  gint32 cpd = (gint32)strtol(cpd_s, NULL, 10);
+  WpDevice *dev = wp_object_manager_lookup(
+      wpa_om, WP_TYPE_DEVICE, WP_CONSTRAINT_TYPE_G_PROPERTY, "bound-id", "=u",
+      dev_id, NULL);
+  if (!dev)
+    return WPA_KIND_OTHER;
+  int kind = WPA_KIND_OTHER;
+  WpIterator *it = wp_pipewire_object_enum_params_sync(
+      WP_PIPEWIRE_OBJECT(dev), "Route", NULL);
+  if (it) {
+    GValue v = G_VALUE_INIT;
+    while (wp_iterator_next(it, &v)) {
+      WpSpaPod *pod = g_value_get_boxed(&v);
+      const char *idn = NULL, *name = NULL;
+      gint32 d = -1;
+      if (pod && wp_spa_pod_get_object(pod, &idn, "device", "i", &d, "name",
+                                       "s", &name, NULL) &&
+          d == cpd && name && !strcasestr(name, "input")) {
+        int k = wpa_classify(name);
+        if (k != WPA_KIND_OTHER)
+          kind = k;
       }
-      if (value < 0)
-        value = 0;
-      next.values[ch] = (pa_volume_t)value;
+      g_value_unset(&v);
     }
-    pulse_sink_volume = next;
-    pa_operation *op = pa_context_set_sink_volume_by_index(
-        pa_ctx, pulse_sink_index, &next, NULL, NULL);
-    if (op)
-      pa_operation_unref(op);
+    wp_iterator_unref(it);
   }
+  g_object_unref(dev);
+  return kind;
 }
 
-static void *pulse_thread_fn(void *arg) {
-  uint64_t last_try = 0;
-  while (atomic_load(&pa_running) && pa_ml) {
-    pulse_apply_scroll_requests();
-    // 100 ms bound keeps the reconnect check live without busy polling.
-    if (pa_mainloop_prepare(pa_ml, 100000) < 0)
-      break;
-    if (pa_mainloop_poll(pa_ml) < 0)
-      break;
-    if (pa_mainloop_dispatch(pa_ml) < 0)
-      break;
-    if (pa_ctx && (pa_context_get_state(pa_ctx) == PA_CONTEXT_FAILED ||
-                   pa_context_get_state(pa_ctx) == PA_CONTEXT_TERMINATED)) {
-      uint64_t now = now_ms();
-      if (now - last_try >= 2000) {
-        last_try = now;
-        IPC_LOG("[pulse] reconnecting\n");
-        pulse_reconnect();
-      }
-    }
+// Flag the module as disconnected/unavailable and wake the main loop.
+static void wpa_set_unavailable(void) {
+  atomic_store(&wpa_pct, -1);
+  atomic_store(&wpa_muted, -1);
+  atomic_store(&wpa_sink_bt, 0);
+  atomic_store(&wpa_sink_kind, WPA_KIND_OTHER);
+  atomic_store(&wpa_available, false);
+  atomic_store(&wpa_dirty, true);
+  wpa_notify();
+}
+
+static void wpa_schedule_recover(void);
+
+// Re-read the default sink's volume, mute state, bluetooth-ness and device
+// class (headphone/speaker).
+static void wpa_refresh(void) {
+  if (!wpa_mixer || !wpa_defnodes)
+    return;
+  guint id = G_MAXUINT32;
+  g_signal_emit_by_name(wpa_defnodes, "get-default-node", "Audio/Sink", &id);
+  double vol;
+  gboolean mute;
+  if (id == 0 || id == G_MAXUINT32 || !wpa_get_volume(id, &vol, &mute)) {
+    // No default sink (or its volume is unreadable): report "disconnected".
+    wpa_node_id = G_MAXUINT32;
+    wpa_set_unavailable();
+    // WirePlumber may have restarted without the PipeWire connection ever
+    // dropping, so nothing else would wake us up again: keep retrying.
+    wpa_schedule_recover();
+    return;
   }
+  wpa_node_id = id;
+  wpa_recover_tries = 0;
+  int bt = 0, kind = WPA_KIND_OTHER;
+  WpNode *node = wp_object_manager_lookup(
+      wpa_om, WP_TYPE_NODE, WP_CONSTRAINT_TYPE_G_PROPERTY, "bound-id", "=u", id,
+      NULL);
+  if (node) {
+    WpPipewireObject *po = WP_PIPEWIRE_OBJECT(node);
+    const char *api = wp_pipewire_object_get_property(po, "device.api");
+    const char *name = wp_pipewire_object_get_property(po, "node.name");
+    if ((api && strstr(api, "bluez")) || (name && strstr(name, "bluez")))
+      bt = 1;
+    // Active port first (headphone jack vs speaker on the same sink), then
+    // the device's form factor / icon name.
+    kind = wpa_route_kind(po);
+    if (kind == WPA_KIND_OTHER)
+      kind = wpa_classify(wp_pipewire_object_get_property(po, "device.form-factor"));
+    if (kind == WPA_KIND_OTHER)
+      kind = wpa_classify(wp_pipewire_object_get_property(po, "device.icon-name"));
+    g_object_unref(node);
+  }
+  int pct = (int)lround(vol * 100.0);
+  atomic_store(&wpa_pct, pct < 0 ? 0 : pct);
+  atomic_store(&wpa_muted, mute ? 1 : 0);
+  atomic_store(&wpa_sink_bt, bt);
+  atomic_store(&wpa_sink_kind, kind);
+  atomic_store(&wpa_available, true);
+  atomic_store(&wpa_dirty, true);
+  IPC_LOG("[wireplumber] sink pct=%d muted=%d bt=%d kind=%d\n", pct, (int)mute,
+          bt, kind);
+  wpa_notify();
+}
+
+static void wpa_changed_cb(gpointer obj, guint id, gpointer data) {
+  wpa_refresh();
+}
+
+static void wpa_om_changed_cb(WpObjectManager *om, gpointer data) {
+  wpa_refresh();
+}
+
+// A device's active route (e.g. headphones plugged in) changed.
+static void wpa_params_changed_cb(WpPipewireObject *obj, const gchar *id,
+                                  gpointer data) {
+  if (id && strcmp(id, "Route") == 0)
+    wpa_refresh();
+}
+
+static void wpa_object_added_cb(WpObjectManager *om, gpointer obj,
+                                gpointer data) {
+  if (WP_IS_DEVICE(obj))
+    g_signal_connect(obj, "params-changed", G_CALLBACK(wpa_params_changed_cb),
+                     NULL);
+}
+
+static void wpa_activated_cb(GObject *o, GAsyncResult *res, gpointer data) {
+  GError *err = NULL;
+  if (!wp_object_activate_finish(WP_OBJECT(o), res, &err)) {
+    IPC_LOG("[wireplumber] activate failed: %s\n", err ? err->message : "?");
+    g_clear_error(&err);
+    wpa_schedule_recover();
+    return;
+  }
+  if (--wpa_pending > 0)
+    return;
+  g_signal_connect(wpa_mixer, "changed", G_CALLBACK(wpa_changed_cb), NULL);
+  g_signal_connect(wpa_defnodes, "changed", G_CALLBACK(wpa_changed_cb), NULL);
+  g_signal_connect(wpa_om, "objects-changed", G_CALLBACK(wpa_om_changed_cb),
+                   NULL);
+  g_signal_connect(wpa_om, "object-added", G_CALLBACK(wpa_object_added_cb),
+                   NULL);
+  wp_core_install_object_manager(wpa_core, wpa_om);
+  wpa_refresh();
+}
+
+static void wpa_loaded_cb(GObject *o, GAsyncResult *res, gpointer data) {
+  GError *err = NULL;
+  if (!wp_core_load_component_finish(WP_CORE(o), res, &err)) {
+    IPC_LOG("[wireplumber] load failed: %s\n", err ? err->message : "?");
+    g_clear_error(&err);
+    wpa_schedule_recover();
+    return;
+  }
+  if (--wpa_pending > 0)
+    return;
+  wpa_mixer = wp_plugin_find(wpa_core, "mixer-api");
+  wpa_defnodes = wp_plugin_find(wpa_core, "default-nodes-api");
+  if (!wpa_mixer || !wpa_defnodes) {
+    wpa_schedule_recover();
+    return;
+  }
+  g_object_set(wpa_mixer, "scale", 1, NULL); // cubic, like wpctl/pavucontrol
+  wpa_pending = 2;
+  wp_object_activate(WP_OBJECT(wpa_mixer), WP_PLUGIN_FEATURE_ENABLED, NULL,
+                     wpa_activated_cb, NULL);
+  wp_object_activate(WP_OBJECT(wpa_defnodes), WP_PLUGIN_FEATURE_ENABLED, NULL,
+                     wpa_activated_cb, NULL);
+}
+
+static void wpa_setup(void);
+static void wpa_teardown(void);
+
+// Timeouts must be attached to wpa_ctx: g_timeout_add_seconds() would use the
+// default main context, which nothing iterates, so they would never fire.
+static guint wpa_add_timeout(guint ms, GSourceFunc fn) {
+  GSource *src = g_timeout_source_new(ms);
+  g_source_set_callback(src, fn, NULL, NULL);
+  guint id = g_source_attach(src, wpa_ctx);
+  g_source_unref(src);
+  return id;
+}
+
+static gboolean wpa_reconnect_cb(gpointer data) {
+  wpa_reconnect_src = 0;
+  wpa_teardown();
+  wpa_setup();
+  return G_SOURCE_REMOVE;
+}
+
+static void wpa_schedule_reconnect(guint ms) {
+  if (!wpa_reconnect_src)
+    wpa_reconnect_src = wpa_add_timeout(ms, wpa_reconnect_cb);
+}
+
+// While there is no default sink: re-read every second, and rebuild the whole
+// connection after a few failed tries (the plugins can be left bound to
+// objects that died with the old WirePlumber).
+static gboolean wpa_recover_cb(gpointer data) {
+  wpa_recover_src = 0;
+  if (atomic_load(&wpa_available)) {
+    wpa_recover_tries = 0;
+    return G_SOURCE_REMOVE;
+  }
+  if (++wpa_recover_tries >= 5) {
+    wpa_recover_tries = 0;
+    IPC_LOG("[wireplumber] no default sink, reconnecting\n");
+    if (!wpa_reconnect_src)
+      wpa_reconnect_cb(NULL);
+    return G_SOURCE_REMOVE;
+  }
+  wpa_refresh(); // re-arms itself while still unavailable
+  if (!atomic_load(&wpa_available))
+    wpa_schedule_recover();
+  return G_SOURCE_REMOVE;
+}
+
+static void wpa_schedule_recover(void) {
+  if (!wpa_recover_src)
+    wpa_recover_src = wpa_add_timeout(1000, wpa_recover_cb);
+}
+
+static void wpa_connected_cb(WpCore *core, gpointer data) {
+  wpa_pending = 2;
+  wp_core_load_component(core, "libwireplumber-module-default-nodes-api",
+                         "module", NULL, "default-nodes-api", NULL,
+                         wpa_loaded_cb, NULL);
+  wp_core_load_component(core, "libwireplumber-module-mixer-api", "module",
+                         NULL, "mixer-api", NULL, wpa_loaded_cb, NULL);
+}
+
+// Server went away (restart): drop everything and retry shortly.
+static void wpa_disconnected_cb(WpCore *core, gpointer data) {
+  IPC_LOG("[wireplumber] disconnected\n");
+  wpa_set_unavailable();
+  wpa_schedule_reconnect(2000);
+}
+
+static void wpa_setup(void) {
+  wpa_core = wp_core_new(wpa_ctx, NULL, NULL);
+  wpa_om = wp_object_manager_new();
+  wp_object_manager_add_interest(wpa_om, WP_TYPE_NODE,
+                                 WP_CONSTRAINT_TYPE_PW_GLOBAL_PROPERTY,
+                                 "media.class", "=s", "Audio/Sink", NULL);
+  // Devices are tracked for their "Route" param (active port: headphones vs
+  // speaker), which needs the full pipewire-object features.
+  wp_object_manager_add_interest(wpa_om, WP_TYPE_DEVICE, NULL);
+  // The "default" metadata object holds default.configured.audio.sink, which
+  // "@switch" writes to make a newly selected sink the default.
+  wp_object_manager_add_interest(wpa_om, WP_TYPE_METADATA,
+                                 WP_CONSTRAINT_TYPE_PW_GLOBAL_PROPERTY,
+                                 "metadata.name", "=s", "default", NULL);
+  wp_object_manager_request_object_features(
+      wpa_om, WP_TYPE_GLOBAL_PROXY, WP_PIPEWIRE_OBJECT_FEATURES_MINIMAL);
+  wp_object_manager_request_object_features(
+      wpa_om, WP_TYPE_DEVICE, WP_PIPEWIRE_OBJECT_FEATURES_ALL);
+  wp_object_manager_request_object_features(wpa_om, WP_TYPE_METADATA,
+                                            WP_OBJECT_FEATURES_ALL);
+  g_signal_connect(wpa_core, "connected", G_CALLBACK(wpa_connected_cb), NULL);
+  g_signal_connect(wpa_core, "disconnected", G_CALLBACK(wpa_disconnected_cb),
+                   NULL);
+  if (!wp_core_connect(wpa_core))
+    wpa_schedule_reconnect(2000);
+}
+
+static void wpa_teardown(void) {
+  if (wpa_core) {
+    g_signal_handlers_disconnect_by_data(wpa_core, NULL);
+    wp_core_disconnect(wpa_core);
+  }
+  g_clear_object(&wpa_mixer);
+  g_clear_object(&wpa_defnodes);
+  g_clear_object(&wpa_om);
+  g_clear_object(&wpa_core);
+  wpa_node_id = G_MAXUINT32;
+  wpa_pending = 0;
+}
+
+static void *wpa_thread_fn(void *arg) {
+  g_main_context_push_thread_default(wpa_ctx);
+  wpa_setup();
+  g_main_loop_run(wpa_loop);
+  wpa_teardown();
+  g_main_context_pop_thread_default(wpa_ctx);
   return NULL;
 }
 
-static void adjust_volume_scroll(Bar *bar, int direction) {
-  if (!bar || !bar->profile || !pa_ml)
+typedef struct {
+  int direction; // +1 = up, -1 = down
+  double step;
+  double max_pct;
+} WpaScrollRequest;
+
+// Runs on wpa_thread.
+static gboolean wpa_scroll_cb(gpointer data) {
+  WpaScrollRequest *req = data;
+  double vol;
+  gboolean mute;
+  if (wpa_mixer && wpa_node_id != G_MAXUINT32 &&
+      wpa_get_volume(wpa_node_id, &vol, &mute)) {
+    double next = vol + req->direction * req->step / 100.0;
+    double max = req->max_pct / 100.0;
+    if (next > max)
+      next = max < vol ? vol : max; // never force the volume down on "up"
+    if (next < 0.0)
+      next = 0.0;
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add(&b, "{sv}", "volume", g_variant_new_double(next));
+    gboolean ok = FALSE;
+    g_signal_emit_by_name(wpa_mixer, "set-volume", wpa_node_id,
+                          g_variant_builder_end(&b), &ok);
+  }
+  g_free(req);
+  return G_SOURCE_REMOVE;
+}
+
+static void adjust_wireplumber_scroll(Bar *bar, int direction) {
+  if (!bar || !bar->profile || !wpa_ctx)
     return;
   g_cfg_ptr = &bar->profile->config;
-  PulseScrollRequest req = {
-      .direction = direction,
-      .step = g_cfg.volume_scroll_step,
-      .max_pct = g_cfg.volume_max,
-  };
-  if (req.step <= 0.0 || !isfinite(req.step) || !isfinite(req.max_pct))
-    return;
-
-  pthread_mutex_lock(&pulse_scroll_mutex);
-  int next = (pulse_scroll_tail + 1) % PULSE_SCROLL_QUEUE_MAX;
-  if (next != pulse_scroll_head) {
-    pulse_scroll_queue[pulse_scroll_tail] = req;
-    pulse_scroll_tail = next;
-  }
-  pthread_mutex_unlock(&pulse_scroll_mutex);
-  pa_mainloop_wakeup(pa_ml);
-}
-
-// Create the persistent PulseAudio context (called once).
-static void pulse_init(void) {
-  if (pa_ml)
-    return;
-  pa_ml = pa_mainloop_new();
-  if (!pa_ml)
-    return;
-  pulse_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  pa_mainloop_api *api = pa_mainloop_get_api(pa_ml);
-  pa_ctx = pa_context_new(api, "mangobar");
-  if (!pa_ctx) {
-    if (pulse_event_fd >= 0)
-      close(pulse_event_fd);
-    pulse_event_fd = -1;
-    pa_mainloop_free(pa_ml);
-    pa_ml = NULL;
+  WpaScrollRequest *req = g_new0(WpaScrollRequest, 1);
+  req->direction = direction;
+  req->step = g_cfg.wireplumber_scroll_step;
+  req->max_pct = g_cfg.wireplumber_max;
+  if (req->step <= 0.0 || !isfinite(req->step) || !isfinite(req->max_pct)) {
+    g_free(req);
     return;
   }
-  pa_context_set_state_callback(pa_ctx, pulse_state_cb, NULL);
-  pa_context_set_subscribe_callback(pa_ctx, pulse_subscribe_cb, NULL);
-  pa_context_connect(pa_ctx, NULL, PA_CONTEXT_NOFLAGS, NULL);
-  atomic_store(&pa_running, true);
-  pthread_create(&pulse_thread, NULL, pulse_thread_fn, NULL);
+  g_main_context_invoke(wpa_ctx, wpa_scroll_cb, req);
 }
 
-static void update_volume() {
-  int pct = atomic_load(&pa_pct);
-  int muted = atomic_load(&pa_muted);
+// Runs on wpa_thread: flip the default sink's mute state.
+static gboolean wpa_mute_cb(gpointer data) {
+  double vol;
+  gboolean mute;
+  if (wpa_mixer && wpa_node_id != G_MAXUINT32 &&
+      wpa_get_volume(wpa_node_id, &vol, &mute)) {
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add(&b, "{sv}", "mute", g_variant_new_boolean(!mute));
+    gboolean ok = FALSE;
+    g_signal_emit_by_name(wpa_mixer, "set-volume", wpa_node_id,
+                          g_variant_builder_end(&b), &ok);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+// "@mute" click action: toggle mute of the default sink.
+static void toggle_wireplumber_mute(void) {
+  if (wpa_ctx)
+    g_main_context_invoke(wpa_ctx, wpa_mute_cb, NULL);
+}
+
+// ---- "@switch": cycle the default output (sink + port) ----
+//
+// Same behaviour as a `cycle-audio-sink` script: walk every available output
+// port of every Audio/Sink node (in node order) and select the one after the
+// active port, wrapping around. The port is selected through the device's
+// "Route" param (saved, so it survives restarts) and the sink is made the
+// default by writing default.configured.audio.sink in the "default" metadata.
+
+#define WPA_SWITCH_MAX 64
+#define SPA_DIRECTION_OUTPUT 1
+#define SPA_AVAILABLE_NO 1
+
+typedef struct {
+  guint node_id;
+  char node_name[256];
+  guint dev_id;      // G_MAXUINT32: the sink has no device (virtual sink)
+  gint32 route_index; // -1: no route to select, only the default changes
+  gint32 route_device;
+  char port_desc[128];
+  char dev_desc[128];
+  bool active;
+} WpaSwitchTarget;
+
+static gint wpa_switch_node_cmp(gconstpointer a, gconstpointer b) {
+  guint32 ia = wp_proxy_get_bound_id(WP_PROXY(*(WpNode *const *)a));
+  guint32 ib = wp_proxy_get_bound_id(WP_PROXY(*(WpNode *const *)b));
+  return ia < ib ? -1 : ia > ib;
+}
+
+// Whether an SPA array pod contains the given int. Array elements come out of
+// the iterator as plain ints or as pods depending on the version, so accept
+// both. *parsed tells whether any element could be read at all.
+static bool wpa_pod_array_has_int(WpSpaPod *arr, gint32 want, bool *parsed) {
+  bool found = false;
+  *parsed = false;
+  if (!arr)
+    return false;
+  WpIterator *it = wp_spa_pod_new_iterator(arr);
+  GValue v = G_VALUE_INIT;
+  while (it && !found && wp_iterator_next(it, &v)) {
+    gint32 n = 0;
+    bool got = false;
+    if (G_VALUE_HOLDS(&v, WP_TYPE_SPA_POD)) {
+      WpSpaPod *e = g_value_get_boxed(&v);
+      got = e && wp_spa_pod_get_int(e, &n);
+    } else if (G_VALUE_HOLDS_INT(&v)) {
+      n = g_value_get_int(&v);
+      got = true;
+    } else if (G_VALUE_HOLDS_UINT(&v)) {
+      n = (gint32)g_value_get_uint(&v);
+      got = true;
+    }
+    if (got) {
+      *parsed = true;
+      if (n == want)
+        found = true;
+    }
+    g_value_unset(&v);
+  }
+  if (it)
+    wp_iterator_unref(it);
+  return found;
+}
+
+// Index of the device's active "Route" for card device `cpd` (output only).
+static gint32 wpa_dev_active_route(WpDevice *dev, gint32 cpd) {
+  gint32 idx = -1;
+  WpIterator *it =
+      wp_pipewire_object_enum_params_sync(WP_PIPEWIRE_OBJECT(dev), "Route", NULL);
+  GValue v = G_VALUE_INIT;
+  while (it && wp_iterator_next(it, &v)) {
+    WpSpaPod *pod = g_value_get_boxed(&v);
+    WpSpaPod *dir_pod = NULL;
+    gint32 i = -1, d = -1;
+    guint32 dir = 0;
+    if (pod && wp_spa_pod_get_object(pod, NULL, "index", "i", &i, "device", "i",
+                                     &d, "direction", "P", &dir_pod, NULL)) {
+      if (dir_pod && wp_spa_pod_get_id(dir_pod, &dir) &&
+          dir == SPA_DIRECTION_OUTPUT && d == cpd)
+        idx = i;
+    }
+    g_clear_pointer(&dir_pod, wp_spa_pod_unref);
+    g_value_unset(&v);
+  }
+  if (it)
+    wp_iterator_unref(it);
+  return idx;
+}
+
+// Index of the device's active profile, -1 when unknown.
+static gint32 wpa_dev_profile_index(WpDevice *dev) {
+  gint32 idx = -1;
+  WpIterator *it = wp_pipewire_object_enum_params_sync(WP_PIPEWIRE_OBJECT(dev),
+                                                       "Profile", NULL);
+  GValue v = G_VALUE_INIT;
+  while (it && idx < 0 && wp_iterator_next(it, &v)) {
+    WpSpaPod *pod = g_value_get_boxed(&v);
+    gint32 i = -1;
+    if (pod && wp_spa_pod_get_object(pod, NULL, "index", "i", &i, NULL))
+      idx = i;
+    g_value_unset(&v);
+  }
+  if (it)
+    wp_iterator_unref(it);
+  return idx;
+}
+
+// Append the selectable (node, port) pairs of one sink node.
+static void wpa_switch_collect(WpNode *node, WpaSwitchTarget *t, int *n) {
+  WpPipewireObject *po = WP_PIPEWIRE_OBJECT(node);
+  const char *name = wp_pipewire_object_get_property(po, "node.name");
+  const char *dev_s = wp_pipewire_object_get_property(po, "device.id");
+  const char *cpd_s = wp_pipewire_object_get_property(po, "card.profile.device");
+  guint node_id = wp_proxy_get_bound_id(WP_PROXY(node));
+  if (!name || *n >= WPA_SWITCH_MAX)
+    return;
+
+  WpDevice *dev = NULL;
+  gint32 cpd = cpd_s ? (gint32)strtol(cpd_s, NULL, 10) : -1;
+  guint dev_id = G_MAXUINT32;
+  if (dev_s && cpd_s) {
+    dev_id = (guint)strtoul(dev_s, NULL, 10);
+    dev = wp_object_manager_lookup(wpa_om, WP_TYPE_DEVICE,
+                                   WP_CONSTRAINT_TYPE_G_PROPERTY, "bound-id",
+                                   "=u", dev_id, NULL);
+  }
+
+  int first = *n;
+  if (dev) {
+    const char *dd = wp_pipewire_object_get_property(WP_PIPEWIRE_OBJECT(dev),
+                                                     "device.description");
+    gint32 prof = wpa_dev_profile_index(dev);
+    gint32 cur = wpa_dev_active_route(dev, cpd);
+    WpIterator *it = wp_pipewire_object_enum_params_sync(
+        WP_PIPEWIRE_OBJECT(dev), "EnumRoute", NULL);
+    GValue v = G_VALUE_INIT;
+    while (it && wp_iterator_next(it, &v) && *n < WPA_SWITCH_MAX) {
+      WpSpaPod *pod = g_value_get_boxed(&v);
+      WpSpaPod *dir_pod = NULL, *av_pod = NULL, *devs = NULL, *profs = NULL;
+      gint32 i = -1;
+      const char *desc = NULL;
+      if (pod && wp_spa_pod_get_object(pod, NULL, "index", "i", &i, "direction",
+                                       "P", &dir_pod, "available", "P",
+                                       &av_pod, "devices", "P", &devs,
+                                       "profiles", "P", &profs, "description",
+                                       "s", &desc, NULL)) {
+        guint32 dir = 0, av = 0;
+        bool ok = dir_pod && wp_spa_pod_get_id(dir_pod, &dir) &&
+                  dir == SPA_DIRECTION_OUTPUT;
+        if (ok && av_pod && wp_spa_pod_get_id(av_pod, &av) &&
+            av == SPA_AVAILABLE_NO)
+          ok = false;
+        bool parsed = false;
+        if (ok && !wpa_pod_array_has_int(devs, cpd, &parsed) && parsed)
+          ok = false;
+        if (ok && prof >= 0 && !wpa_pod_array_has_int(profs, prof, &parsed) &&
+            parsed)
+          ok = false;
+        if (ok) {
+          WpaSwitchTarget *x = &t[(*n)++];
+          memset(x, 0, sizeof(*x));
+          x->node_id = node_id;
+          x->dev_id = dev_id;
+          x->route_index = i;
+          x->route_device = cpd;
+          x->active = (node_id == wpa_node_id && i == cur);
+          snprintf(x->node_name, sizeof(x->node_name), "%s", name);
+          snprintf(x->port_desc, sizeof(x->port_desc), "%s", desc ? desc : "");
+          snprintf(x->dev_desc, sizeof(x->dev_desc), "%s", dd ? dd : "");
+        }
+      }
+      g_clear_pointer(&dir_pod, wp_spa_pod_unref);
+      g_clear_pointer(&av_pod, wp_spa_pod_unref);
+      g_clear_pointer(&devs, wp_spa_pod_unref);
+      g_clear_pointer(&profs, wp_spa_pod_unref);
+      g_value_unset(&v);
+    }
+    if (it)
+      wp_iterator_unref(it);
+    g_object_unref(dev);
+  }
+
+  // Sink without any selectable port (virtual sink, or no device): it still
+  // counts as one entry, only the default changes.
+  if (*n == first && *n < WPA_SWITCH_MAX) {
+    const char *nd = wp_pipewire_object_get_property(po, "node.description");
+    WpaSwitchTarget *x = &t[(*n)++];
+    memset(x, 0, sizeof(*x));
+    x->node_id = node_id;
+    x->dev_id = G_MAXUINT32;
+    x->route_index = -1;
+    x->route_device = -1;
+    x->active = (node_id == wpa_node_id);
+    snprintf(x->node_name, sizeof(x->node_name), "%s", name);
+    snprintf(x->dev_desc, sizeof(x->dev_desc), "%s", nd ? nd : name);
+  }
+}
+
+// Runs on wpa_thread.
+static gboolean wpa_switch_cb(gpointer data) {
+  if (!wpa_om)
+    return G_SOURCE_REMOVE;
+
+  GPtrArray *nodes = g_ptr_array_new_with_free_func(g_object_unref);
+  WpIterator *it =
+      wp_object_manager_new_filtered_iterator(wpa_om, WP_TYPE_NODE, NULL);
+  GValue v = G_VALUE_INIT;
+  while (it && wp_iterator_next(it, &v)) {
+    gpointer o = g_value_get_object(&v);
+    if (o)
+      g_ptr_array_add(nodes, g_object_ref(o));
+    g_value_unset(&v);
+  }
+  if (it)
+    wp_iterator_unref(it);
+  g_ptr_array_sort(nodes, wpa_switch_node_cmp);
+
+  WpaSwitchTarget *t = g_new0(WpaSwitchTarget, WPA_SWITCH_MAX);
+  int n = 0;
+  for (guint i = 0; i < nodes->len; i++)
+    wpa_switch_collect(g_ptr_array_index(nodes, i), t, &n);
+  g_ptr_array_free(nodes, TRUE);
+
+  if (n < 2) {
+    IPC_LOG("[switch] nothing to switch to (%d output)\n", n);
+    g_free(t);
+    return G_SOURCE_REMOVE;
+  }
+
+  int cur = -1;
+  for (int i = 0; i < n && cur < 0; i++)
+    if (t[i].active)
+      cur = i;
+  for (int i = 0; i < n && cur < 0; i++) // active port unknown: same sink
+    if (t[i].node_id == wpa_node_id)
+      cur = i;
+  const WpaSwitchTarget *next = &t[(cur + 1) % n]; // cur == -1 -> first
+
+  if (next->route_index >= 0) {
+    WpDevice *dev = wp_object_manager_lookup(
+        wpa_om, WP_TYPE_DEVICE, WP_CONSTRAINT_TYPE_G_PROPERTY, "bound-id", "=u",
+        next->dev_id, NULL);
+    if (dev) {
+      WpSpaPod *pod = wp_spa_pod_new_object(
+          "Spa:Pod:Object:Param:Route", "Route", "index", "i",
+          next->route_index, "device", "i", next->route_device, "save", "b",
+          TRUE, NULL);
+      wp_pipewire_object_set_param(WP_PIPEWIRE_OBJECT(dev), "Route", 0, pod);
+      g_object_unref(dev);
+    }
+  }
+
+  WpMetadata *md = wp_object_manager_lookup(
+      wpa_om, WP_TYPE_METADATA, WP_CONSTRAINT_TYPE_PW_GLOBAL_PROPERTY,
+      "metadata.name", "=s", "default", NULL);
+  if (md) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "name", next->node_name);
+    char *json = cJSON_PrintUnformatted(o);
+    if (json)
+      wp_metadata_set(md, 0, "default.configured.audio.sink",
+                      "Spa:String:JSON", json);
+    cJSON_free(json);
+    cJSON_Delete(o);
+    g_object_unref(md);
+  }
+  IPC_LOG("[switch] output -> '%s' on '%s' (%s)\n", next->port_desc,
+          next->dev_desc, next->node_name);
+  g_free(t);
+  return G_SOURCE_REMOVE;
+}
+
+// "@switch" click action: cycle the default audio output.
+static void switch_wireplumber_output(void) {
+  if (wpa_ctx)
+    g_main_context_invoke(wpa_ctx, wpa_switch_cb, NULL);
+}
+
+// Start the WirePlumber client thread (called once).
+static void wpa_init(void) {
+  if (wpa_ctx)
+    return;
+  wp_init(WP_INIT_PIPEWIRE);
+  wpa_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  wpa_ctx = g_main_context_new();
+  wpa_loop = g_main_loop_new(wpa_ctx, FALSE);
+  wpa_thread_started = pthread_create(&wpa_thread, NULL, wpa_thread_fn, NULL) == 0;
+}
+
+static void update_wireplumber() {
+  int pct = atomic_load(&wpa_pct);
+  int muted = atomic_load(&wpa_muted);
+  bool avail = atomic_load(&wpa_available);
   Bar *bar;
   wl_list_for_each(bar, &bar_list, link) {
-    // PulseAudio not ready yet: keep 0% until the first sink event arrives.
-    bar->volume_pct = pct >= 0 ? pct : 0;
-    bar->volume_muted = muted == 1;
-    bar->volume_bt = atomic_load(&pa_sink_bt) || atomic_load(&pa_source_bt);
+    // WirePlumber not ready yet: keep 0% until the first sink event arrives.
+    bar->wireplumber_pct = pct >= 0 ? pct : 0;
+    bar->wireplumber_available = avail;
+    bar->wireplumber_muted = avail && muted == 1;
+    bar->wireplumber_bt = avail && atomic_load(&wpa_sink_bt);
+    bar->wireplumber_kind = atomic_load(&wpa_sink_kind);
   }
 }
 
@@ -6225,7 +6762,7 @@ static void update_system_info(void) {
   update_cpu();
   update_mem();
   update_brightness();
-  update_volume();
+  update_wireplumber();
   update_battery();
   update_network();
   update_clock();
@@ -6364,7 +6901,7 @@ static void event_loop() {
   while (running) {
     int tray_fd = tray ? tray_get_fd(tray) : -1;
     struct pollfd fds[7];
-    int nfds = 0, ipc_idx = -1, tray_idx = -1, pa_idx = -1, udev_idx = -1;
+    int nfds = 0, ipc_idx = -1, tray_idx = -1, wpa_idx = -1, udev_idx = -1;
     int signal_idx = -1, reload_idx = -1;
     fds[nfds++] =
         (struct pollfd){.fd = wl_fd, .events = POLLIN | POLLERR | POLLHUP};
@@ -6382,9 +6919,9 @@ static void event_loop() {
       fds[nfds++] = (struct pollfd){.fd = tray_fd,
                                     .events = (short)(POLLIN | tev)};
     }
-    if (pulse_event_fd >= 0) {
-      pa_idx = nfds;
-      fds[nfds++] = (struct pollfd){.fd = pulse_event_fd, .events = POLLIN};
+    if (wpa_event_fd >= 0) {
+      wpa_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = wpa_event_fd, .events = POLLIN};
     }
     if (g_udev_fd >= 0) {
       udev_idx = nfds;
@@ -6486,9 +7023,9 @@ static void event_loop() {
     if (tray_idx >= 0 && (fds[tray_idx].revents & (POLLIN | POLLOUT))) {
       tray_dispatch(tray);
     }
-    if (pa_idx >= 0 && (fds[pa_idx].revents & POLLIN)) {
+    if (wpa_idx >= 0 && (fds[wpa_idx].revents & POLLIN)) {
       uint64_t v;
-      while (read(pulse_event_fd, &v, sizeof(v)) > 0)
+      while (read(wpa_event_fd, &v, sizeof(v)) > 0)
         ;
     }
     if (udev_idx >= 0 && (fds[udev_idx].revents & POLLIN))
@@ -6500,8 +7037,8 @@ static void event_loop() {
       Bar *b;
       wl_list_for_each(b, &bar_list, link) b->redraw = true;
     }
-    if (atomic_exchange(&pa_dirty, false)) {
-      update_volume();
+    if (atomic_exchange(&wpa_dirty, false)) {
+      update_wireplumber();
       Bar *b;
       wl_list_for_each(b, &bar_list, link) b->redraw = true;
     }
@@ -6536,7 +7073,7 @@ static void event_loop() {
       if (sec - last_sec >= effective_interval(0)) {
         last_sec = sec;
         update_brightness();
-        update_volume();
+        update_wireplumber();
         update_battery();
         update_clock();
         sys_changed = true;
@@ -6653,7 +7190,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   ModuleStyle *all[] = {&rt->st_tags[0], &rt->st_tags[1], &rt->st_tags[2],
                         &rt->st_tags[3], &rt->st_tags[4], &rt->st_layout,
                         &rt->st_title,   &rt->st_clock,   &rt->st_clock_date, &rt->st_cpu,
-                        &rt->st_mem,     &rt->st_brightness, &rt->st_volume,
+                        &rt->st_mem,     &rt->st_brightness, &rt->st_wireplumber,
                         &rt->st_keymode, &rt->st_keyboardlayout, &rt->st_network,
                         &rt->st_hide_clients, &rt->st_battery, &rt->st_overview,
                         &rt->st_separator, &rt->st_tray, &rt->st_bar, &rt->st_bar_sel};
@@ -6693,8 +7230,10 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   hex_to_pixman(mem_bg_color_hex, &rt->st_mem.bg);
   hex_to_pixman(brightness_fg_color_hex, &rt->st_brightness.fg);
   hex_to_pixman(brightness_bg_color_hex, &rt->st_brightness.bg);
-  hex_to_pixman(volume_fg_color_hex, &rt->st_volume.fg);
-  hex_to_pixman(volume_bg_color_hex, &rt->st_volume.bg);
+  hex_to_pixman(wireplumber_fg_color_hex, &rt->st_wireplumber.fg);
+  hex_to_pixman(wireplumber_bg_color_hex, &rt->st_wireplumber.bg);
+  rt->st_wireplumber_muted = rt->st_wireplumber;
+  rt->st_wireplumber_disconnected = rt->st_wireplumber;
   hex_to_pixman(clock_fg_color_hex, &rt->st_clock.fg);
   hex_to_pixman(clock_bg_color_hex, &rt->st_clock.bg);
   for (int i = 0; i < MANGOBAR_MAX_CUSTOM; i++) {
@@ -6781,7 +7320,18 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css(&rt->st_cpu, "cpu", NULL);
   apply_css(&rt->st_mem, "mem", NULL);
   apply_css(&rt->st_brightness, "brightness", NULL);
-  apply_css(&rt->st_volume, "volume", NULL);
+  {
+    Style wp_base = style_resolve(&g_style_sheet, "wireplumber", NULL);
+    Style wp_muted =
+        style_resolve_module_only(&g_style_sheet, "wireplumber", "muted");
+    apply_css_resolved(&rt->st_wireplumber, wp_base);
+    Style wp_disc = style_resolve_module_only(&g_style_sheet, "wireplumber",
+                                              "disconnected");
+    apply_css_resolved(&rt->st_wireplumber_muted,
+                       style_overlay(&wp_base, &wp_muted));
+    apply_css_resolved(&rt->st_wireplumber_disconnected,
+                       style_overlay(&wp_base, &wp_disc));
+  }
   apply_css(&rt->st_keymode, "keymode", NULL);
   apply_css(&rt->st_keyboardlayout, "keyboardlayout", NULL);
   // Network: base #network plus combinable .connected/.disconnected and
@@ -7340,7 +7890,7 @@ int main(int argc, char **argv) {
   }
   update_system_info();
   update_custom_modules();
-  pulse_init();
+  wpa_init();
   udev_init();
   register_custom_signals();
   reload_init(css_file);
@@ -7355,19 +7905,16 @@ int main(int argc, char **argv) {
     close(ipc_fd);
   if (tray)
     tray_destroy(tray);
-  if (pa_ml) {
-    atomic_store(&pa_running, false);
-    pa_mainloop_wakeup(pa_ml);
-    pthread_join(pulse_thread, NULL);
+  if (wpa_loop) {
+    g_main_loop_quit(wpa_loop);
+    if (wpa_thread_started)
+      pthread_join(wpa_thread, NULL);
+    g_main_loop_unref(wpa_loop);
   }
-  if (pa_ctx)
-    pa_context_disconnect(pa_ctx);
-  if (pa_ctx)
-    pa_context_unref(pa_ctx);
-  if (pa_ml)
-    pa_mainloop_free(pa_ml);
-  if (pulse_event_fd >= 0)
-    close(pulse_event_fd);
+  if (wpa_ctx)
+    g_main_context_unref(wpa_ctx);
+  if (wpa_event_fd >= 0)
+    close(wpa_event_fd);
   if (signal_fd >= 0)
     close(signal_fd);
   if (g_udev_mon)

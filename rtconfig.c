@@ -125,6 +125,60 @@ static void cfg_icons(cJSON *obj, const char *key, char icons[][16],
   }
 }
 
+// Parse one "format-icons" entry: a single string or an array of level icons.
+static int icon_set_parse(cJSON *v, IconSet *set) {
+  int n = 0;
+  if (cJSON_IsString(v)) {
+    snprintf(set->icons[n++], 16, "%s", v->valuestring);
+  } else if (cJSON_IsArray(v)) {
+    cJSON *item;
+    cJSON_ArrayForEach(item, v) {
+      if (n >= WPI_MAX_LEVEL_ICONS) // keep the first 5, ignore the rest
+        break;
+      if (cJSON_IsString(item))
+        snprintf(set->icons[n++], 16, "%s", item->valuestring);
+    }
+  } else {
+    return -1;
+  }
+  set->count = n;
+  return n;
+}
+
+// wireplumber "format-icons": {headphone, speaker, bluetooth-earphone,
+// bluetooth-speaker, default}. Missing keys fall back to "default" at runtime.
+static void cfg_wireplumber_format_icons(cJSON *m, MangoConfig *cfg) {
+  cJSON *fi = cJSON_GetObjectItemCaseSensitive(m, "format-icons");
+  if (!cJSON_IsObject(fi))
+    return;
+  static const struct {
+    const char *key;
+    int kind;
+  } keys[] = {
+      {"headphone", WPI_HEADPHONE},
+      {"speaker", WPI_SPEAKER},
+      {"bluetooth-earphone", WPI_BT_EARPHONE},
+      {"bluetooth-headphone", WPI_BT_EARPHONE}, // alias
+      {"bluetooth-speaker", WPI_BT_SPEAKER},
+      {"default", WPI_DEFAULT},
+  };
+  for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+    cJSON *v = cJSON_GetObjectItemCaseSensitive(fi, keys[i].key);
+    if (!v)
+      continue;
+    IconSet tmp = {.count = 0};
+    int n = icon_set_parse(v, &tmp);
+    if (n < 0)
+      continue;
+    // An empty "default" would leave nothing to fall back on: keep built-in.
+    if (n == 0 && keys[i].kind == WPI_DEFAULT)
+      continue;
+    cfg->wireplumber_format_icons[keys[i].kind] = tmp;
+    if (keys[i].kind == WPI_DEFAULT)
+      cfg->wireplumber_default_icons_set = true;
+  }
+}
+
 static int module_id(const char *name) {
   if (!name)
     return M_NONE;
@@ -142,8 +196,8 @@ static int module_id(const char *name) {
     return M_MEM;
   if (strcmp(name, "backlight") == 0)
     return M_BRIGHTNESS;
-  if (strcmp(name, "pulseaudio") == 0)
-    return M_VOLUME;
+  if (strcmp(name, "wireplumber") == 0)
+    return M_WIREPLUMBER;
   if (strcmp(name, "clock") == 0 || strcmp(name, "clock#time") == 0)
     return M_CLOCK_TIME;
   if (strcmp(name, "clock#date") == 0)
@@ -185,8 +239,6 @@ static const char *module_internal_name(const char *name) {
     return "mem";
   if (strcmp(name, "backlight") == 0)
     return "brightness";
-  if (strcmp(name, "pulseaudio") == 0)
-    return "volume";
   if (strcmp(name, "hideclients") == 0 || strcmp(name, "hide_clients") == 0)
     return "hideclients";
   if (strncmp(name, "custom/", 7) == 0) {
@@ -651,29 +703,35 @@ static void parse_module_configs(cJSON *root) {
     set_action_smooth_threshold("brightness", m);
   }
 
-  m = cJSON_GetObjectItemCaseSensitive(root, "pulseaudio");
+  m = cJSON_GetObjectItemCaseSensitive(root, "wireplumber");
   if (cJSON_IsObject(m)) {
-    cfg_str(m, "format", parse_target->volume_fmt, sizeof(parse_target->volume_fmt));
-    cfg_str(m, "format-muted", parse_target->volume_fmt_muted,
-            sizeof(parse_target->volume_fmt_muted));
-    cfg_str(m, "icon-muted", parse_target->volume_muted_icon,
-            sizeof(parse_target->volume_muted_icon));
-    cfg_str(m, "icon-bluetooth", parse_target->volume_bt_icon,
-            sizeof(parse_target->volume_bt_icon));
-    parse_target->volume_scroll_step =
-        cfg_double(m, "scroll-step", parse_target->volume_scroll_step);
-    parse_target->volume_max =
-        cfg_double(m, "max-volume", parse_target->volume_max);
-    cfg_icons(m, "icons", parse_target->volume_icons, &parse_target->volume_icon_count,
-              MANGOBAR_MAX_ICONS);
-    cfg_alt(m, "volume");
-    set_action("volume",
+    cfg_str(m, "format", parse_target->wireplumber_fmt, sizeof(parse_target->wireplumber_fmt));
+    cfg_str(m, "format-muted", parse_target->wireplumber_fmt_muted,
+            sizeof(parse_target->wireplumber_fmt_muted));
+    cfg_str(m, "format-disconnected", parse_target->wireplumber_fmt_disconnected,
+            sizeof(parse_target->wireplumber_fmt_disconnected));
+    cfg_str(m, "tooltip-muted", parse_target->wireplumber_tooltip_muted,
+            sizeof(parse_target->wireplumber_tooltip_muted));
+    cfg_str(m, "tooltip-disconnected",
+            parse_target->wireplumber_tooltip_disconnected,
+            sizeof(parse_target->wireplumber_tooltip_disconnected));
+    cfg_str(m, "icon-muted", parse_target->wireplumber_muted_icon,
+            sizeof(parse_target->wireplumber_muted_icon));
+    cfg_str(m, "icon-bluetooth", parse_target->wireplumber_bt_icon,
+            sizeof(parse_target->wireplumber_bt_icon));
+    parse_target->wireplumber_scroll_step =
+        cfg_double(m, "scroll-step", parse_target->wireplumber_scroll_step);
+    parse_target->wireplumber_max =
+        cfg_double(m, "max-volume", parse_target->wireplumber_max);
+    cfg_wireplumber_format_icons(m, parse_target);
+    cfg_alt(m, "wireplumber");
+    set_action("wireplumber",
                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "on-click")),
                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "on-click-middle")),
                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "on-click-right")),
                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "on-scroll-up")),
                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "on-scroll-down")));
-    set_action_smooth_threshold("volume", m);
+    set_action_smooth_threshold("wireplumber", m);
   }
 
   m = cJSON_GetObjectItemCaseSensitive(root, "clock#time");
@@ -809,12 +867,8 @@ static void defaults_into(MangoConfig *cfg) {
   snprintf(cfg->brightness_fmt, sizeof(cfg->brightness_fmt), "%s",
            "☀{}%");
   cfg->brightness_scroll_step = 2.0;
-  snprintf(cfg->volume_fmt, sizeof(cfg->volume_fmt), "%s",
-           "♪{}%");
-  snprintf(cfg->volume_fmt_muted, sizeof(cfg->volume_fmt_muted), "%s",
-           "🔇 {}%");
-  cfg->volume_scroll_step = 5.0;
-  cfg->volume_max = 100.0;
+  cfg->wireplumber_scroll_step = 5.0;
+  cfg->wireplumber_max = 100.0;
   snprintf(cfg->layout_format, sizeof(cfg->layout_format), "%s", "{}");
   snprintf(cfg->title_format, sizeof(cfg->title_format), "%s", "{}");
   snprintf(cfg->cpu_format, sizeof(cfg->cpu_format), "%s", "CPU:{}%");
@@ -870,17 +924,19 @@ static void defaults_into(MangoConfig *cfg) {
        i++)
     snprintf(cfg->brightness_icons[cfg->brightness_icon_count++], 16, "%s",
              brightness_level_icons[i]);
-  static const char *volume_level_icons[] = {"󰝟", "󰕿", "󰕾"};
-  cfg->volume_icon_count = 0;
-  for (size_t i = 0;
-       i < sizeof(volume_level_icons) / sizeof(volume_level_icons[0]) &&
-       cfg->volume_icon_count < MANGOBAR_MAX_ICONS;
-       i++)
-    snprintf(cfg->volume_icons[cfg->volume_icon_count++], 16, "%s",
-             volume_level_icons[i]);
-  snprintf(cfg->volume_muted_icon, sizeof(cfg->volume_muted_icon), "%s",
+  static const char *wireplumber_level_icons[] = {"󰝟", "󰕿", "󰕾"};
+  memset(cfg->wireplumber_format_icons, 0, sizeof(cfg->wireplumber_format_icons));
+  {
+    IconSet *def = &cfg->wireplumber_format_icons[WPI_DEFAULT];
+    for (size_t i = 0;
+         i < sizeof(wireplumber_level_icons) / sizeof(wireplumber_level_icons[0]) &&
+         def->count < WPI_MAX_LEVEL_ICONS;
+         i++)
+      snprintf(def->icons[def->count++], 16, "%s", wireplumber_level_icons[i]);
+  }
+  snprintf(cfg->wireplumber_muted_icon, sizeof(cfg->wireplumber_muted_icon), "%s",
            "󰝟");
-  snprintf(cfg->volume_bt_icon, sizeof(cfg->volume_bt_icon), "%s", "󰂯");
+  snprintf(cfg->wireplumber_bt_icon, sizeof(cfg->wireplumber_bt_icon), "%s", "󰂯");
   add_action(cfg, "tags", "@view", NULL, NULL, NULL, NULL);
   // Default module layout
   cfg->left_order[cfg->left_count++] = M_TAGS;
@@ -890,7 +946,7 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->right_order[cfg->right_count++] = M_CPU;
   cfg->right_order[cfg->right_count++] = M_MEM;
   cfg->right_order[cfg->right_count++] = M_BRIGHTNESS;
-  cfg->right_order[cfg->right_count++] = M_VOLUME;
+  cfg->right_order[cfg->right_count++] = M_WIREPLUMBER;
   cfg->right_order[cfg->right_count++] = M_CLOCK_TIME;
   cfg->css_path[0] = '\0';
   cfg->hot_reload_config = false;

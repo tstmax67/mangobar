@@ -40,7 +40,7 @@ Libraries:
 - `pixman`
 - `cairo`
 - `pango`
-- `libpulse`
+- `wireplumber`
 - `systemd-libs`
 - `gdk-pixbuf2`
 - `libxkbcommon`
@@ -49,7 +49,7 @@ Arch:
 
 ```sh
 sudo pacman -S --needed meson ninja cjson wayland wayland-protocols \
-  fcft tllist pixman cairo pango libpulse systemd-libs gdk-pixbuf2 libxkbcommon
+  fcft tllist pixman cairo pango wireplumber systemd-libs gdk-pixbuf2 libxkbcommon
 ```
 
 Debian/Ubuntu:
@@ -57,7 +57,7 @@ Debian/Ubuntu:
 ```sh
 sudo apt install meson ninja-build libcjson-dev libwayland-dev \
   wayland-protocols libfcft-dev libpixman-1-dev libcairo2-dev \
-  libpango1.0-dev libpulse-dev libtllist-dev libsystemd-dev libgdk-pixbuf-2.0-dev \
+  libpango1.0-dev wireplumber-dev libtllist-dev libsystemd-dev libgdk-pixbuf-2.0-dev \
   libxkbcommon-dev pkg-config
 ```
 
@@ -74,7 +74,7 @@ sudo ninja -C build install
 If `meson.build` changes after a `git pull`, ninja re-runs meson
 automatically; install any newly added dependencies first.
 
-Runtime note: built-in volume scrolling uses the existing PulseAudio
+Runtime note: built-in volume scrolling uses the native wireplumber
 connection. Built-in brightness scrolling writes sysfs and falls back to
 logind's `SetBrightness` method when the user cannot write sysfs, matching
 `brightnessctl`'s behavior. `pamixer` / `brightnessctl` are only needed if

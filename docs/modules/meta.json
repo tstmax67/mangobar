@@ -12,7 +12,7 @@
 		"layout",
 		"memory",
 		"network",
-		"pulseaudio",
+		"wireplumber",
 		"tags",
 		"tray",
 		"window"

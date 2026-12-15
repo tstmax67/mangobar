@@ -40,7 +40,7 @@ group (the window module absorbs the squeeze).
 {
     "modules-left": ["workspaces", "layout", "window"],
     "modules-center": [],
-    "modules-right": ["memory", "pulseaudio", "battery", "clock#time"]
+    "modules-right": ["memory", "wireplumber", "battery", "clock#time"]
 }
 ```
 
@@ -120,7 +120,7 @@ speeds are averaged over the interval as well, so larger intervals give
 steadier readings. The `network` module additionally re-detects its interface
 immediately on network `udev` events, so a link change does not have to wait
 for the next interval. Modules not listed above ignore `interval`:
-`pulseaudio` and `backlight` update on system events, while `battery` and
+`wireplumber` and `backlight` update on system events, while `battery` and
 `clock` follow the global `sys-interval`.
 
 ### `format-alt`
@@ -150,6 +150,8 @@ Actions are configured through each module's `on-click` / `on-click-middle` /
 | --- | --- |
 | `@view` | Switch to a tag over IPC (tags module) |
 | `@toggle` | Toggle a tag over IPC (tags module) |
+| `@mute` | Toggle mute of the default audio sink (wireplumber module) |
+| `@switch` | Cycle the default audio output: next available port of the current device, then the next sink, wrapping around (wireplumber module) |
 | `@ipc:xxx` | Send `xxx` verbatim over the compositor IPC socket |
 | anything else | Run via `/bin/sh -c` |
 

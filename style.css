@@ -2,7 +2,7 @@
  * mangobar style (only modules/properties this bar supports)
  *
  * Modules: bar / tags / layout / title / overview /
- *          clock / cpu / mem / brightness / volume /
+ *          clock / cpu / mem / brightness / wireplumber /
  *          network / keymode / keyboardlayout / tray / custom-<name>
  * Tag states: tags.active / tags.occupied / tags.urgent / tags.empty
  * Network states: network.connected / network.disconnected /
@@ -101,9 +101,17 @@
     background-color: #d3869b;
     color: #1b1a1a;
 }
-#volume {
+#wireplumber {
     background-color: #d19e27;
     color: #1b1a1a;
+}
+#wireplumber.muted {
+    background-color: #504945;
+    color: #a89984;
+}
+#wireplumber.disconnected {
+    background-color: #3c3836;
+    color: #7c6f64;
 }
 #network {
     background-color: #b8bb26;

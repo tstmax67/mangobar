@@ -23,7 +23,7 @@
         // "keyboardlayout",
         "cpu",
         "memory",
-        "pulseaudio",
+        "wireplumber",
         "backlight",
         "battery",
         "clock#date",
@@ -81,10 +81,22 @@
         "icons": ["󰃚", "󰃛", "󰃜", "󰃝", "󰃞", "󰃟"],
         "scroll-step": 2
     },
-    "pulseaudio": {
+    "wireplumber": {
         "format": "{icon} {volume}% {bt}",
         "format-muted": "󰝟 {volume}% {bt}",
-        "icons": ["󰝟", "󰕿", "󰕾"],
+        // Shown when WirePlumber is not running / has no default sink
+        // (style with #wireplumber.disconnected).
+        "format-disconnected": "{icon}",
+        // Level icons per device type; anything not listed uses "default".
+        // Each entry is a single icon or an array of level icons (low -> high),
+        // at most 5 icons per entry (extra icons are ignored).
+        "format-icons": {
+            "headphone": ["󰋋"],
+            "speaker": ["󰓃"],
+            "bluetooth-earphone": ["󰋋"],
+            "bluetooth-speaker": ["󰓃"],
+            "default": ["󰝟", "󰕿", "󰕾"]
+        },
         // "icon-bluetooth": "󰂯",
         "scroll-step": 5,
         "max-volume": 150
