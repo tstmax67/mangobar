@@ -352,6 +352,7 @@ typedef struct {
   ModuleStyle st_tags_hover_scratch;
   Style st_tag_hover_css;
   Style st_tag_state_hover_css[5]; // "#tags.<state>:hover", per st_tags index
+  Style st_tag_state_css[5];       // "#tags.<state>", per st_tags index
   ModuleStyle st_layout, st_title, st_clock, st_clock_date, st_cpu, st_mem;
   ModuleStyle st_network, st_network_connected, st_network_wifi;
   ModuleStyle st_network_ethernet, st_network_disconnected;
@@ -1703,7 +1704,10 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
         st = &g_rt->st_tags[si];
         if (bar->hover_tag == i) {
           g_rt->st_tags_hover_scratch = *st;
-          apply_css_resolved(&g_rt->st_tags_hover_scratch, g_rt->st_tag_hover_css);
+          // The state's own properties win over the plain "#tags:hover" ones
+          Style hs = g_rt->st_tag_hover_css;
+          style_mask(&hs, &g_rt->st_tag_state_css[si]);
+          apply_css_resolved(&g_rt->st_tags_hover_scratch, hs);
           // "#tags.active:hover" etc. refine the plain "#tags:hover"
           apply_css_resolved(&g_rt->st_tags_hover_scratch,
                              g_rt->st_tag_state_hover_css[si]);
@@ -1968,6 +1972,12 @@ static int build_module_entries(Bar *bar, const int *order, int count,
             strcmp(e->module, "clock.date") == 0 ? "clock" : e->module;
         Style hs = style_resolve_state_only(&g_style_sheet, hmod, "hover");
         hover_st = *e->st;
+        // The state's own properties win over the plain "#module:hover" ones
+        for (int k = 0; k < 3 && e->hover_states[k]; k++) {
+          Style own = style_resolve_state_only(&g_style_sheet, hmod,
+                                               e->hover_states[k]);
+          style_mask(&hs, &own);
+        }
         apply_css_resolved(&hover_st, hs);
         // "#module.state:hover" (e.g. #network.disconnected:hover) refines it
         for (int k = 0; k < 3 && e->hover_states[k]; k++) {
@@ -7297,10 +7307,14 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css_resolved(&rt->st_tags[4],
                      style_resolve_module_only(&g_style_sheet, "workspaces",
                                                "inactive"));
-  Style hov_tags = style_resolve(&g_style_sheet, "tags", "hover");
+  // Hover overlays take only ":hover" rules: base "*" / "#tags" rules here
+  // would override the colors of the tag's state (e.g. #tags.empty).
+  Style hov_all = style_resolve_state_only(&g_style_sheet, "*", "hover");
+  Style hov_tags = style_resolve_state_only(&g_style_sheet, "tags", "hover");
   Style hov_ws =
-      style_resolve_module_only(&g_style_sheet, "workspaces", "hover");
-  rt->st_tag_hover_css = style_overlay(&hov_tags, &hov_ws);
+      style_resolve_state_only(&g_style_sheet, "workspaces", "hover");
+  Style hov_base = style_overlay(&hov_all, &hov_tags);
+  rt->st_tag_hover_css = style_overlay(&hov_base, &hov_ws);
   {
     static const char *const tag_states[5] = {"active", "occupied", "urgent",
                                               "empty", "inactive"};
@@ -7310,6 +7324,10 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
       Style a = style_resolve_state_only(&g_style_sheet, "tags", sn);
       Style b = style_resolve_state_only(&g_style_sheet, "workspaces", sn);
       rt->st_tag_state_hover_css[i] = style_overlay(&a, &b);
+      Style c = style_resolve_state_only(&g_style_sheet, "tags", tag_states[i]);
+      Style d =
+          style_resolve_state_only(&g_style_sheet, "workspaces", tag_states[i]);
+      rt->st_tag_state_css[i] = style_overlay(&c, &d);
     }
   }
   apply_css(&rt->st_layout, "layout", NULL);

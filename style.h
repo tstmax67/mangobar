@@ -173,6 +173,10 @@ void style_tooltip_font(const StyleSheet *ss, const char *parent, int *size,
 // Overlay `over` on top of `base`: fields set in `over` replace base values.
 Style style_overlay(const Style *base, const Style *over);
 
+// Unset in `dst` every property that `by` sets, so that overlaying `dst`
+// afterwards leaves those properties alone.
+void style_mask(Style *dst, const Style *by);
+
 // Build an fcft font string from CSS font settings.
 // Returns fallback when no font is set. Static buffer.
 const char *style_font_string(const StyleSheet *ss, const char *fallback);

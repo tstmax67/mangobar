@@ -1617,6 +1617,43 @@ Style style_overlay(const Style *base, const Style *over) {
   return d;
 }
 
+void style_mask(Style *dst, const Style *by) {
+  if (by->color_set)
+    dst->color_set = false;
+  if (by->background_set)
+    dst->background_set = false;
+  if (by->border_color_set)
+    dst->border_color_set = false;
+  if (by->padding_left_set)
+    dst->padding_left_set = false;
+  if (by->padding_right_set)
+    dst->padding_right_set = false;
+  if (by->margin_top_set)
+    dst->margin_top_set = false;
+  if (by->margin_left_set)
+    dst->margin_left_set = false;
+  if (by->margin_right_set)
+    dst->margin_right_set = false;
+  if (by->radius_set)
+    dst->radius_set = false;
+  if (by->min_width_set)
+    dst->min_width_set = false;
+  if (by->max_width_set)
+    dst->max_width_set = false;
+  if (by->width_set)
+    dst->width_set = false;
+  if (by->text_align_set)
+    dst->text_align_set = false;
+  if (by->transition_set)
+    dst->transition_set = false;
+  if (by->animation_set)
+    dst->animation_set = false;
+  if (by->font_weight_set)
+    dst->font_weight_set = false;
+  dst->border_w_set &= (unsigned char)~by->border_w_set;
+  dst->border_c_set &= (unsigned char)~by->border_c_set;
+}
+
 Style style_resolve(const StyleSheet *ss, const char *module,
                     const char *state) {
   Style s = {0};
