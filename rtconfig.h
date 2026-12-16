@@ -79,7 +79,7 @@ typedef struct {
 // Per-instance battery module ("battery" + "battery#<device>")
 typedef struct {
   char name[40]; // module name used for hotspots/actions: "battery" or "battery#BAT0"
-  char device[32]; // sysfs name to read; "" = first battery found
+  char device[32]; // UPower device (NativePath, e.g. BAT0, or object path); "" = first battery
   char fmt[64];
   char icon_charging[16];
   char icon_full[16];

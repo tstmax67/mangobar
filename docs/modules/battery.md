@@ -3,21 +3,16 @@ title: Battery
 description: Options and usage for the Battery module in mangobar.
 ---
 
-Shows charge percent and status. By default the first battery found is used;
-on multi-battery laptops each battery can be shown separately with
-`battery#BAT0`, `battery#BAT1`, ... — each instance is configured and styled
-independently, and a battery that is unplugged simply hides its module.
+Shows charge percent and status, read from upower over d-bus. The first
+power-supply battery upower reports is used unless `device` is set or
+with class `battery#BAT0`, `battery#BAT1`. If no battery is found, or upower
+is missing or not running, a warning is printed to stderr and the module stays
+visible but empty.
 
 ```jsonc
-"modules-right": ["battery#BAT0", "battery#BAT1"],
-
-"battery#BAT0": {
-    "format": "{icon} {percent}%",
-    "hide-on-ac": true
-},
-"battery#BAT1": {
-    "format": "{icon} {percent}%",
-    "hide-on-ac": true
+"battery": {
+    "format": "{percent}%",
+    "hide-on-ac": false
 }
 ```
 
@@ -25,13 +20,13 @@ independently, and a battery that is unplugged simply hides its module.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `format` | string | `{icon} {percent}% {status}` | Display format (see placeholders) |
-| `icons` | string array | built-in 11 levels | Icons shown by charge level while discharging |
-| `icon-charging` | string | — | Icon used while charging |
-| `icon-full` | string | — | Icon used when full |
-| `icon-ac` | string | — | Plug icon shown when on AC |
+| `format` | string | `{percent}%` | Display format (see placeholders) |
+| `icons` | string array | none (`{icon}` is empty) | Icons shown by charge level while discharging |
+| `icon-charging` | string | follows `icons` | Icon used while charging |
+| `icon-full` | string | follows `icons` | Icon used when full |
+| `icon-ac` | string | follows `icons` | Plug icon shown when on AC |
+| `device` | string | first battery | UPower battery to use: native name (`BAT0`) or object path; `battery#BAT0` sets it implicitly |
 | `hide-on-ac` | bool | `false` | Hide the module entirely while plugged in |
-| `device` | string | first battery | sysfs battery device (plain `battery` module only) |
 
 ## Placeholders
 
@@ -39,7 +34,8 @@ independently, and a battery that is unplugged simply hides its module.
 | --- | --- |
 | `{}` / `{percent}` | Charge percent |
 | `{icon}` | Icon by state / level |
-| `{status}` | Status string (Charging / Full / Discharging / ...) |
+| `{status}` | e.g. `Charging, 1 hour 5 minutes until full`, `Fully charged`, `Plugged in, not charging`, etc |
+| `{power}` | Power in watts (charge/discharge rate) |
 | `{ac}` | AC plug icon when plugged in |
 
 ## Styling

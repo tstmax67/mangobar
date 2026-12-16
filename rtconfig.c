@@ -430,11 +430,11 @@ static MangoBatteryCfg *find_battery(const char *name) {
   // batteries[0] holds the defaults; inherit them for battery#<device> too
   *bc = parse_target->batteries[0];
   snprintf(bc->name, sizeof(bc->name), "%s", name);
-  bc->enabled = true;
   if (strncmp(name, "battery#", 8) == 0)
     snprintf(bc->device, sizeof(bc->device), "%.31s", name + 8);
   else
     bc->device[0] = '\0';
+  bc->enabled = true;
   return bc;
 }
 
@@ -927,18 +927,7 @@ static void defaults_into(MangoConfig *cfg) {
   MangoBatteryCfg *bc0 = &cfg->batteries[0];
   cfg->battery_count = 1;
   snprintf(bc0->name, sizeof(bc0->name), "%s", "battery");
-  snprintf(bc0->fmt, sizeof(bc0->fmt), "%s", "{icon} {percent}% {status}");
-  snprintf(bc0->icon_charging, sizeof(bc0->icon_charging), "%s", "󰂄");
-  snprintf(bc0->icon_full, sizeof(bc0->icon_full), "%s", "󰁹");
-  snprintf(bc0->icon_discharging, sizeof(bc0->icon_discharging), "%s", "󰁿");
-  snprintf(bc0->icon_ac, sizeof(bc0->icon_ac), "%s", "");
-  static const char *battery_level_icons[] = {
-      "󰂎", "󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"};
-  for (size_t i = 0;
-       i < sizeof(battery_level_icons) / sizeof(battery_level_icons[0]) &&
-       bc0->icon_count < MANGOBAR_MAX_ICONS;
-       i++)
-    snprintf(bc0->icons[bc0->icon_count++], 16, "%s", battery_level_icons[i]);
+  snprintf(bc0->fmt, sizeof(bc0->fmt), "%s", "{percent}%");
   static const char *brightness_level_icons[] = {
       "󰃚", "󰃛", "󰃜", "󰃝", "󰃞", "󰃟"};
   cfg->brightness_icon_count = 0;

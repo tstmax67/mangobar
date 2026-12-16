@@ -445,17 +445,19 @@ static void format_int(const char *fmt, int value, const char *icon, char *out,
   format_value(fmt, tmp, icon, out, outsz);
 }
 
-// Battery format: {percent}, {icon}, {status} and {ac} (plug icon)
+// Battery format: {percent}, {icon}, {status}, {ac} (plug icon), {power} (W)
 static void format_battery(const char *fmt, int percent, const char *status,
-                           const char *icon, const char *ac, char *out,
-                           size_t outsz) {
-  char pct[16];
+                           const char *icon, const char *ac, double watts,
+                           char *out, size_t outsz) {
+  char pct[16], pw[16];
   snprintf(pct, sizeof(pct), "%d", percent);
+  snprintf(pw, sizeof(pw), "%.1f", watts);
   const FmtArg args[] = {{"{}", pct},
                          {"{percent}", pct},
                          {"{icon}", icon},
                          {"{status}", status},
-                         {"{ac}", ac}};
+                         {"{ac}", ac},
+                         {"{power}", pw}};
   format_expand(fmt, args, LENGTH(args), out, outsz);
 }
 
@@ -469,6 +471,17 @@ static const char *level_icon(const char icons[][16], int count, int pct) {
   if (idx < 0)
     idx = 0;
   return icons[idx];
+}
+
+// Icon for the battery state; empty icon-charging/icon-full fall back to the
+// level icon from "icons".
+static const char *battery_icon(const MangoBatteryCfg *bc, const char *status,
+                                int pct) {
+  if (strncmp(status, "Charging", 8) == 0 && bc->icon_charging[0])
+    return bc->icon_charging;
+  if (strncmp(status, "Fully", 5) == 0 && bc->icon_full[0])
+    return bc->icon_full;
+  return level_icon(bc->icons, bc->icon_count, pct);
 }
 
 // Detected class of the active sink (see wpa_refresh)
@@ -713,7 +726,8 @@ typedef struct Bar {
   int battery_pct[MANGOBAR_MAX_BATTERIES];
   bool battery_present[MANGOBAR_MAX_BATTERIES];
   bool battery_on_ac[MANGOBAR_MAX_BATTERIES];
-  char battery_status[MANGOBAR_MAX_BATTERIES][16];
+  char battery_status[MANGOBAR_MAX_BATTERIES][64];
+  double battery_watts[MANGOBAR_MAX_BATTERIES];
   bool wireplumber_bt;
   int wireplumber_kind;
   int brightness_pct, wireplumber_pct;
@@ -1834,21 +1848,26 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     if (bi >= g_cfg.battery_count)
       return 0;
     MangoBatteryCfg *bc = &g_cfg.batteries[bi];
-    if (!bc->enabled || !bar->battery_present[bi])
+    if (!bc->enabled)
       return 0;
+    if (!bar->battery_present[bi]) { // keep the module visible but empty
+      dst = texts[(*text_n)++];
+      dst[0] = '\0';
+      ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_battery,
+                                .module = bc->name, .tag = -1};
+      return n;
+    }
     if (bc->hide_on_ac && bar->battery_on_ac[bi])
       return 0;
-    const char *icon;
-    if (strncmp(bar->battery_status[bi], "Charging", 8) == 0)
-      icon = bc->icon_charging;
-    else if (strncmp(bar->battery_status[bi], "Full", 4) == 0)
-      icon = bc->icon_full;
-    else
-      icon = level_icon(bc->icons, bc->icon_count, bar->battery_pct[bi]);
+    const char *icon = battery_icon(bc, bar->battery_status[bi],
+                                    bar->battery_pct[bi]);
     dst = texts[(*text_n)++];
     format_battery(module_fmt(bc->name, bc->fmt, bar), bar->battery_pct[bi],
                    bar->battery_status[bi], icon,
-                   bar->battery_on_ac[bi] ? bc->icon_ac : "", dst, 256);
+                   bar->battery_on_ac[bi]
+                       ? (bc->icon_ac[0] ? bc->icon_ac : level_icon(bc->icons, bc->icon_count, bar->battery_pct[bi]))
+                       : "",
+                   bar->battery_watts[bi], dst, 256);
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_battery,
                               .module = bc->name, .tag = -1};
     return n;
@@ -2175,7 +2194,7 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
     add_class(e, state);
     if (strncmp(status, "Charging", 8) == 0)
       add_class(e, "charging");
-    else if (strncmp(status, "Full", 4) == 0)
+    else if (strncmp(status, "Fully", 5) == 0)
       add_class(e, "full");
     else if (strncmp(status, "Discharging", 11) == 0)
       add_class(e, "discharging");
@@ -4915,15 +4934,13 @@ static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
     if (!fmt)
       return false;
     MangoBatteryCfg *bc = &g_cfg.batteries[bi];
-    const char *icon;
-    if (strncmp(bar->battery_status[bi], "Charging", 8) == 0)
-      icon = bc->icon_charging;
-    else if (strncmp(bar->battery_status[bi], "Full", 4) == 0)
-      icon = bc->icon_full;
-    else
-      icon = level_icon(bc->icons, bc->icon_count, bar->battery_pct[bi]);
+    const char *icon = battery_icon(bc, bar->battery_status[bi],
+                                    bar->battery_pct[bi]);
     format_battery(fmt, bar->battery_pct[bi], bar->battery_status[bi], icon,
-                   bar->battery_on_ac[bi] ? bc->icon_ac : "", out, n);
+                   bar->battery_on_ac[bi]
+                       ? (bc->icon_ac[0] ? bc->icon_ac : level_icon(bc->icons, bc->icon_count, bar->battery_pct[bi]))
+                       : "",
+                   bar->battery_watts[bi], out, n);
   } else if (!strcmp(m, "cpu")) {
     if (!fmt)
       return false;
@@ -6993,101 +7010,146 @@ static void adjust_brightness_scroll(Bar *bar, int direction) {
     brightness_dirty = true;
 }
 
-// Battery: scan /sys/class/power_supply and fill per-instance state so
-// "battery" (first battery found) and "battery#BAT0"/"battery#BAT1" can be
-// shown separately. Re-scanning every update also picks up batteries that are
-// hot-plugged or removed.
+// Battery via UPower (D-Bus): the first power-supply battery is used.
+static void fmt_duration(int64_t secs, char *out, size_t n) {
+  int64_t m = (secs + 30) / 60, h = m / 60;
+  m %= 60;
+  if (h == 0 && m == 0)
+    snprintf(out, n, "less than a minute");
+  else if (h == 0)
+    snprintf(out, n, "%d minute%s", (int)m, m == 1 ? "" : "s");
+  else if (m == 0)
+    snprintf(out, n, "%d hour%s", (int)h, h == 1 ? "" : "s");
+  else
+    snprintf(out, n, "%d hour%s %d minute%s", (int)h, h == 1 ? "" : "s",
+             (int)m, m == 1 ? "" : "s");
+}
+
+static sd_bus *g_batt_bus;
+static bool g_batt_match;
+
+typedef struct {
+  bool have, on_ac;
+  int fail; // -1 ok, 0 no battery, 1 upower unavailable
+  int pct;
+  double watts;
+  char status[64];
+} BatInfo;
+
+static bool battery_matches(sd_bus *bus, const char *path, const char *want) {
+  if (!want[0])
+    return true;
+  if (strcmp(path, want) == 0)
+    return true;
+  const char *base = strrchr(path, '/');
+  if (base && (strcmp(base + 1, want) == 0 ||
+               (strncmp(base + 1, "battery_", 8) == 0 &&
+                strcmp(base + 9, want) == 0)))
+    return true;
+  char *np = NULL;
+  bool ok = sd_bus_get_property_string(bus, "org.freedesktop.UPower", path,
+                                       "org.freedesktop.UPower.Device",
+                                       "NativePath", NULL, &np) >= 0 &&
+            np && strcmp(np, want) == 0;
+  free(np);
+  return ok;
+}
+
+// Query UPower for the battery matching `want` ("" = first battery).
+static void query_battery(sd_bus **busp, const char *want, BatInfo *o) {
+  const char *U = "org.freedesktop.UPower", *UI = "org.freedesktop.UPower.Device";
+  memset(o, 0, sizeof(*o));
+  o->fail = -1;
+  snprintf(o->status, sizeof(o->status), "Unknown");
+  if (!*busp && sd_bus_default_system(busp) < 0)
+    *busp = NULL;
+  sd_bus *bus = *busp;
+  if (!bus) {
+    o->fail = 1;
+    return;
+  }
+  sd_bus_error err = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  char dev[256] = "";
+  if (sd_bus_call_method(bus, U, "/org/freedesktop/UPower", U,
+                         "EnumerateDevices", &err, &reply, "") < 0) {
+    sd_bus_error_free(&err);
+    o->fail = 1;
+    sd_bus_unref(bus); // drop a stale connection, retry next update
+    *busp = NULL;
+    g_batt_match = false;
+    return;
+  }
+  sd_bus_message_enter_container(reply, 'a', "o");
+  const char *path;
+  while (!dev[0] && sd_bus_message_read(reply, "o", &path) > 0) {
+    uint32_t type = 0;
+    int ps = 0;
+    if (sd_bus_get_property_trivial(bus, U, path, UI, "Type", NULL, 'u',
+                                    &type) >= 0 && type == 2 &&
+        sd_bus_get_property_trivial(bus, U, path, UI, "PowerSupply", NULL, 'b',
+                                    &ps) >= 0 && ps &&
+        battery_matches(bus, path, want))
+      snprintf(dev, sizeof(dev), "%s", path);
+  }
+  sd_bus_message_unref(reply);
+  if (!dev[0]) {
+    o->fail = 0;
+    return;
+  }
+  double p = 0;
+  uint32_t st = 0;
+  int64_t tte = 0, ttf = 0;
+  int ob = 1;
+  sd_bus_get_property_trivial(bus, U, dev, UI, "Percentage", NULL, 'd', &p);
+  sd_bus_get_property_trivial(bus, U, dev, UI, "State", NULL, 'u', &st);
+  sd_bus_get_property_trivial(bus, U, dev, UI, "TimeToEmpty", NULL, 'x', &tte);
+  sd_bus_get_property_trivial(bus, U, dev, UI, "TimeToFull", NULL, 'x', &ttf);
+  sd_bus_get_property_trivial(bus, U, dev, UI, "EnergyRate", NULL, 'd',
+                              &o->watts);
+  sd_bus_get_property_trivial(bus, U, "/org/freedesktop/UPower", U, "OnBattery",
+                              NULL, 'b', &ob);
+  o->on_ac = !ob;
+  o->pct = p < 0 ? 0 : p > 100 ? 100 : (int)(p + 0.5);
+  o->have = true;
+  char t[48];
+  char *S = o->status;
+  size_t N = sizeof(o->status);
+  switch (st) {
+  case 1:
+    if (ttf > 0) {
+      fmt_duration(ttf, t, sizeof(t));
+      snprintf(S, N, "Charging, %s until full", t);
+    } else
+      snprintf(S, N, "Charging, time unknown");
+    break;
+  case 2:
+    if (tte > 0) {
+      fmt_duration(tte, t, sizeof(t));
+      snprintf(S, N, "Discharging, %s remaining", t);
+    } else
+      snprintf(S, N, "Discharging, time unknown");
+    break;
+  case 3:
+    snprintf(S, N, "Battery empty");
+    break;
+  case 4:
+    snprintf(S, N, "Fully charged");
+    break;
+  case 5:
+  case 6:
+    snprintf(S, N, o->on_ac ? "Plugged in, not charging"
+                            : "Discharging, time unknown");
+    break;
+  }
+}
+
 static void update_battery(void) {
   if (!(g_used & USE_BATTERY))
     return;
-  char devs[MANGOBAR_MAX_BATTERIES][32];
-  int caps[MANGOBAR_MAX_BATTERIES];
-  char status[MANGOBAR_MAX_BATTERIES][16];
-  bool have[MANGOBAR_MAX_BATTERIES] = {false};
-  int n = 0;
-  bool any_charging = false;
-
-  DIR *d = opendir("/sys/class/power_supply");
-  if (d) {
-    struct dirent *e;
-    while ((e = readdir(d)) && n < MANGOBAR_MAX_BATTERIES) {
-      char p[320], type[32] = {0};
-      snprintf(p, sizeof(p), "/sys/class/power_supply/%s/type", e->d_name);
-      FILE *f = fopen(p, "r");
-      if (!f || !fgets(type, sizeof(type), f) ||
-          strncmp(type, "Battery", 7) != 0) {
-        if (f)
-          fclose(f);
-        continue;
-      }
-      fclose(f);
-
-      char st[32] = {0};
-      snprintf(p, sizeof(p), "/sys/class/power_supply/%s/status", e->d_name);
-      f = fopen(p, "r");
-      if (f) {
-        if (fgets(st, sizeof(st), f)) {
-          st[strcspn(st, "\n")] = '\0';
-          if (strncmp(st, "Charging", 8) == 0)
-            any_charging = true;
-        }
-        fclose(f);
-      }
-
-      int cap = -1;
-      snprintf(p, sizeof(p), "/sys/class/power_supply/%s/capacity", e->d_name);
-      f = fopen(p, "r");
-      if (f) {
-        if (fscanf(f, "%d", &cap) != 1)
-          cap = -1;
-        fclose(f);
-      }
-
-      // Keep devices sorted so the default "battery" is always the first one
-      // (e.g. BAT0) regardless of readdir order.
-      int ins = n;
-      while (ins > 0 && strcmp(e->d_name, devs[ins - 1]) < 0) {
-        snprintf(devs[ins], sizeof(devs[ins]), "%s", devs[ins - 1]);
-        caps[ins] = caps[ins - 1];
-        snprintf(status[ins], sizeof(status[ins]), "%s", status[ins - 1]);
-        have[ins] = have[ins - 1];
-        ins--;
-      }
-      snprintf(devs[ins], sizeof(devs[ins]), "%.31s", e->d_name);
-      caps[ins] = cap;
-      snprintf(status[ins], sizeof(status[ins]), "%s",
-               st[0] ? st : "Unknown");
-      have[ins] = cap >= 0;
-      n++;
-    }
-    closedir(d);
-  }
-
-  bool on_ac = any_charging;
-  d = opendir("/sys/class/power_supply");
-  if (d) {
-    struct dirent *e;
-    while ((e = readdir(d))) {
-      char p[320], type[32] = {0};
-      snprintf(p, sizeof(p), "/sys/class/power_supply/%s/type", e->d_name);
-      FILE *f = fopen(p, "r");
-      if (f && fgets(type, sizeof(type), f) &&
-          strncmp(type, "Mains", 5) == 0) {
-        fclose(f);
-        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/online", e->d_name);
-        f = fopen(p, "r");
-        if (f) {
-          int on = 0;
-          if (fscanf(f, "%d", &on) == 1 && on)
-            on_ac = true;
-          fclose(f);
-        }
-      } else if (f) {
-        fclose(f);
-      }
-    }
-    closedir(d);
-  }
+  static unsigned warned; // bit i: no battery for instance i; bit 31: upower
+  struct { char dev[32]; BatInfo info; } cache[MANGOBAR_MAX_BATTERIES];
+  int nc = 0;
 
   Bar *b;
   wl_list_for_each(b, &bar_list, link) {
@@ -7095,36 +7157,74 @@ static void update_battery(void) {
       continue;
     const MangoConfig *cfg = &b->profile->config;
     for (int i = 0; i < cfg->battery_count; i++) {
-      const MangoBatteryCfg *bc = &cfg->batteries[i];
-      int idx = -1;
-      if (bc->device[0]) {
-        for (int j = 0; j < n; j++)
-          if (strcmp(devs[j], bc->device) == 0) {
-            idx = j;
-            break;
-          }
-      } else if (n > 0) {
-        idx = 0; // default: first battery
+      const char *want = cfg->batteries[i].device;
+      int c = 0;
+      while (c < nc && strcmp(cache[c].dev, want) != 0)
+        c++;
+      if (c == nc && nc < MANGOBAR_MAX_BATTERIES) {
+        snprintf(cache[nc].dev, sizeof(cache[nc].dev), "%s", want);
+        query_battery(&g_batt_bus, want, &cache[nc].info);
+        nc++;
       }
-      if (idx >= 0 && have[idx]) {
-        int pct = caps[idx];
-        if (pct < 0)
-          pct = 0;
-        if (pct > 100)
-          pct = 100;
-        b->battery_pct[i] = pct;
-        b->battery_present[i] = true;
-        snprintf(b->battery_status[i], sizeof(b->battery_status[i]), "%s",
-                 status[idx]);
-      } else {
-        b->battery_pct[i] = 0;
-        b->battery_present[i] = false;
-        snprintf(b->battery_status[i], sizeof(b->battery_status[i]), "%s",
-                 "Unknown");
+      if (c >= nc)
+        c = nc - 1;
+      const BatInfo *o = &cache[c].info;
+      unsigned bit = 1u << i;
+      if (o->have) {
+        warned &= ~(bit | (1u << 31));
+      } else if (o->fail == 1) {
+        if (!(warned & (1u << 31)))
+          fprintf(stderr, "mangobar: warning: UPower is not available or not "
+                          "running, battery module is empty\n");
+        warned |= 1u << 31;
+      } else if (!(warned & bit)) {
+        warned |= bit;
+        fprintf(stderr, "mangobar: warning: no battery%s%s found via UPower, "
+                        "battery module is empty\n",
+                want[0] ? " " : "", want);
       }
-      b->battery_on_ac[i] = on_ac;
+      b->battery_present[i] = o->have;
+      b->battery_pct[i] = o->pct;
+      b->battery_watts[i] = o->watts;
+      b->battery_on_ac[i] = o->have && o->on_ac;
+      snprintf(b->battery_status[i], sizeof(b->battery_status[i]), "%s",
+               o->status);
     }
   }
+}
+
+// Subscribe to UPower signals so state changes (plugged -> charging, ...) show
+// up immediately instead of waiting for the next poll. Returns the bus fd.
+static int battery_bus_prepare(void) {
+  if (!g_batt_bus && sd_bus_default_system(&g_batt_bus) < 0) {
+    g_batt_bus = NULL;
+    return -1;
+  }
+  if (!g_batt_match) {
+    if (sd_bus_add_match(g_batt_bus, NULL,
+                         "type='signal',sender='org.freedesktop.UPower'", NULL,
+                         NULL) < 0)
+      return -1;
+    g_batt_match = true;
+  }
+  return sd_bus_get_fd(g_batt_bus);
+}
+
+// Drain pending bus messages; returns true if the battery should be re-read.
+static bool battery_bus_drain(void) {
+  bool any = false;
+  int r;
+  if (!g_batt_bus)
+    return false;
+  while ((r = sd_bus_process(g_batt_bus, NULL)) > 0)
+    any = true;
+  if (r < 0) { // connection lost: reconnect on the next loop
+    sd_bus_unref(g_batt_bus);
+    g_batt_bus = NULL;
+    g_batt_match = false;
+    any = true;
+  }
+  return any;
 }
 
 // CPU load/usage. The percentage is a rate, so sampling windows shorter than
@@ -7249,7 +7349,7 @@ static uint64_t bar_poll_hash(const Bar *b, const MangoConfig *cfg) {
   HMIX(b->wireplumber_bt); HMIX(b->wireplumber_kind);
   for (int i = 0; i < MANGOBAR_MAX_BATTERIES; i++) {
     HMIX(b->battery_pct[i]); HMIX(b->battery_present[i]);
-    HMIX(b->battery_on_ac[i]); HSTR(b->battery_status[i]);
+    HMIX(b->battery_on_ac[i]); HMIX(b->battery_watts[i]); HSTR(b->battery_status[i]);
   }
   HMIX(b->net_up); HMIX(b->net_kind); HMIX(b->net_dbm);
   HMIX(b->net_signal_valid); HMIX(rx); HMIX(tx);
@@ -7635,7 +7735,8 @@ static void event_loop() {
   while (running) {
     sync_used_modules();
     int tray_fd = tray ? tray_get_fd(tray) : -1;
-    struct pollfd fds[7];
+    struct pollfd fds[8];
+    int bat_idx = -1;
     int nfds = 0, ipc_idx = -1, tray_idx = -1, wpa_idx = -1, udev_idx = -1;
     int signal_idx = -1, reload_idx = -1;
     fds[nfds++] =
@@ -7661,6 +7762,13 @@ static void event_loop() {
     if (g_udev_fd >= 0) {
       udev_idx = nfds;
       fds[nfds++] = (struct pollfd){.fd = g_udev_fd, .events = POLLIN};
+    }
+    if (g_used & USE_BATTERY) {
+      int bfd = battery_bus_prepare();
+      if (bfd >= 0) {
+        bat_idx = nfds;
+        fds[nfds++] = (struct pollfd){.fd = bfd, .events = POLLIN};
+      }
     }
     if (g_reload_fd >= 0) {
       reload_idx = nfds;
@@ -7783,6 +7891,9 @@ static void event_loop() {
     }
     if (udev_idx >= 0 && (fds[udev_idx].revents & POLLIN))
       udev_dispatch();
+    if (bat_idx >= 0 && (fds[bat_idx].revents & POLLIN) &&
+        battery_bus_drain())
+      last_batt_sec = 0; // refresh the battery now
     reload_tick();
     if (sys_refresh) {
       sys_refresh = false;
@@ -8141,6 +8252,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css(&rt->st_mem, "mem", NULL);
   apply_css(&rt->st_brightness, "brightness", NULL);
   rt->st_brightness.keep_empty = true; // visible without a "format"
+  rt->st_battery.keep_empty = true; // visible (empty) without a battery
   {
     Style wp_base = style_resolve(&g_style_sheet, "wireplumber", NULL);
     Style wp_muted =
