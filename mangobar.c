@@ -447,6 +447,7 @@ static void format_int(const char *fmt, int value, const char *icon, char *out,
 
 // Memory (kB from /proc/meminfo): total, avail, swap total, swap free.
 static long g_mem_kb[4];
+static bool g_net_bar_speed; // bar formats use {up}/{down} (redraw hash only)
 static bool g_mem_ext; // bar format uses sizes (redraw hash only)
 
 static bool mem_fmt_ext(const char *f) {
@@ -586,6 +587,15 @@ static void format_network(const char *fmt, const char *ifname,
                            const char *down, const char *up, const char *status,
                            const char *type, const char *icon, char *out,
                            size_t outsz) {
+  bool conn = status[0] == 'c';
+  if (!ifname[0])
+    ifname = "none";
+  if (!ipaddr[0])
+    ipaddr = conn ? "n/a" : "none";
+  if (!ssid[0])
+    ssid = conn ? "n/a" : "none";
+  if (!type[0])
+    type = conn ? "unknown" : "none";
   const FmtArg args[] = {
       // Longer keys first: format_expand matches by prefix.
       {"{signal-percent}", strength}, {"{}", ifname},
@@ -601,16 +611,24 @@ static void format_network(const char *fmt, const char *ifname,
   format_expand(fmt, args, LENGTH(args), out, outsz);
 }
 
-// Pick the module icon for the current link state.
+// Pick the module icon for the current link state. Unset icon-* options fall
+// back to signal-icons: weakest when disconnected, strongest when wired, the
+// current level (or strongest) for wifi.
 static const char *network_icon(const char *wifi, const char *ethernet,
-                                const char *disconnected, bool up, int kind) {
+                                const char *disconnected, bool up, int kind,
+                                const char *signal) {
+  const char *icon = !up ? disconnected : kind == 2 ? wifi
+                     : kind == 1 ? ethernet : "";
+  if (icon[0] || (up && kind != 1 && kind != 2))
+    return icon;
+  int n = g_cfg.network_signal_icon_count;
+  if (n <= 0)
+    return "";
   if (!up)
-    return disconnected;
-  if (kind == 2)
-    return wifi;
-  if (kind == 1)
-    return ethernet;
-  return "";
+    return g_cfg.network_signal_icons[0];
+  if (kind == 2 && signal[0])
+    return signal;
+  return g_cfg.network_signal_icons[n - 1];
 }
 
 // Map a dBm reading to a phone-like strength: -90 dBm and below is 0%, -70 dBm
@@ -2073,10 +2091,6 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     {
       int ai = alt_index("network");
       dst = texts[(*text_n)++];
-      const char *icon =
-          network_icon(g_cfg.network_icon_wifi, g_cfg.network_icon_ethernet,
-                       g_cfg.network_icon_disconnected, bar->net_up,
-                       bar->net_kind);
       const char *status = bar->net_up ? "connected" : "disconnected";
       const char *type = !bar->net_up ? ""
                          : bar->net_kind == 2 ? "wifi"
@@ -2090,10 +2104,14 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                             g_cfg.network_signal_icon_count, pct);
         snprintf(strength, sizeof(strength), "%d", pct);
       }
+      const char *icon =
+          network_icon(g_cfg.network_icon_wifi, g_cfg.network_icon_ethernet,
+                       g_cfg.network_icon_disconnected, bar->net_up,
+                       bar->net_kind, signal);
+      char down[32], up[32];
+      format_speed(bar->net_rx_kbps, down, sizeof(down));
+      format_speed(bar->net_tx_kbps, up, sizeof(up));
       if (ai >= 0 && bar->alt_on[ai]) {
-        char down[32], up[32];
-        format_speed(bar->net_rx_kbps, down, sizeof(down));
-        format_speed(bar->net_tx_kbps, up, sizeof(up));
         format_network(g_cfg.alts[ai].fmt, bar->net_ifname, bar->net_ipaddr,
                        bar->net_ssid, signal, strength, down, up, status, type,
                        icon, dst, 256);
@@ -2110,7 +2128,7 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
             fmt = g_cfg.network_format_ethernet;
         }
         format_network(fmt, bar->net_ifname, bar->net_ipaddr, bar->net_ssid,
-                       signal, strength, "", "", status, type, icon, dst, 256);
+                       signal, strength, down, up, status, type, icon, dst, 256);
       }
       ModuleStyle *nst = &g_rt->st_network;
       if (!bar->net_up)
@@ -5064,7 +5082,8 @@ static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
     if (fmt) {
       const char *icon = network_icon(
           g_cfg.network_icon_wifi, g_cfg.network_icon_ethernet,
-          g_cfg.network_icon_disconnected, bar->net_up, bar->net_kind);
+          g_cfg.network_icon_disconnected, bar->net_up, bar->net_kind,
+          signal);
       format_network(fmt, bar->net_ifname, bar->net_ipaddr, bar->net_ssid,
                      signal, strength, down, up, status, type, icon, out, n);
     } else {
@@ -6170,7 +6189,20 @@ static void detect_active_iface(char *out, size_t outsz, int *kind) {
   }
 }
 
-// Network: active interface name + link state + optional speed (speed mode)
+// True when any network format (or the tooltip) uses {up}/{down}.
+static bool net_wants_speed(bool bar_only) {
+  const MangoTooltipFormat *tf = bar_only ? NULL : tooltip_cfg("network");
+  const char *f[] = {g_cfg.network_format, g_cfg.network_format_wifi,
+                     g_cfg.network_format_ethernet,
+                     g_cfg.network_format_disconnected,
+                     tf && tf->fmt[0] ? tf->fmt : ""};
+  for (size_t i = 0; i < LENGTH(f); i++)
+    if (strstr(f[i], "{up}") || strstr(f[i], "{down}"))
+      return true;
+  return false;
+}
+
+// Network: active interface name + link state + optional speed
 static void update_network(void) {
   if (!(g_used & USE_NET))
     return;
@@ -6207,7 +6239,8 @@ static void update_network(void) {
   }
 
   Bar *b;
-  bool need_speed = false;
+  bool need_speed = net_wants_speed(false);
+  g_net_bar_speed = net_wants_speed(true);
   int nai = alt_index("network");
   wl_list_for_each(b, &bar_list, link) {
     if (nai >= 0 && b->alt_on[nai])
@@ -6220,7 +6253,11 @@ static void update_network(void) {
     b->net_signal_valid = signal_valid;
     b->net_dbm = smooth_dbm;
   }
-  if (!need_speed || !ifname[0])
+  if (!ifname[0]) {
+    wl_list_for_each(b, &bar_list, link) b->net_rx_kbps = b->net_tx_kbps = 0;
+    return;
+  }
+  if (!need_speed)
     return;
 
   // Read rx/tx bytes from /proc/net/dev and compute delta speed
@@ -7381,7 +7418,10 @@ static uint64_t bar_poll_hash(const Bar *b, const MangoConfig *cfg) {
   uint64_t h = 1469598103934665603ULL;
 #define HMIX(x) h = fnv_mix(h, &(x), sizeof(x))
 #define HSTR(x) h = fnv_mix(h, (x), strlen(x) + 1)
-  long rx = lround(b->net_rx_kbps * 100.0), tx = lround(b->net_tx_kbps * 100.0);
+  int nai = alt_index("network");
+  bool spd = g_net_bar_speed || (nai >= 0 && b->alt_on[nai]);
+  long rx = spd ? lround(b->net_rx_kbps * 100.0) : 0;
+  long tx = spd ? lround(b->net_tx_kbps * 100.0) : 0;
   long ld = lround(b->cpu_load * 100.0);
   HMIX(b->cpu_pct); HMIX(ld); HMIX(b->mem_pct); long mk[2] = {g_mem_ext ? g_mem_kb[1] >> 10 : 0, g_mem_ext ? g_mem_kb[3] >> 10 : 0}; HMIX(mk);
   HMIX(b->brightness_pct); HMIX(b->wireplumber_pct);

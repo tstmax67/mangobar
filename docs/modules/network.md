@@ -38,26 +38,26 @@ away.
 | `format-wifi` | string | — | Format used while connected over wifi (e.g. `{signal} {ssid}`); falls back to `format` |
 | `format-ethernet` | string | — | Format used while connected over ethernet; falls back to `format` |
 | `format-disconnected` | string | `{icon}` | Format used while no interface is connected; empty falls back to `format` |
-| `icon-wifi` | string | `󰖩` | Icon used for a wireless link |
-| `icon-ethernet` | string | `󰈀` | Icon used for a wired link |
-| `icon-disconnected` | string | `󰖪` | Icon used when nothing is connected |
-| `signal-icons` | string array | 5 built-in levels | Wi‑Fi signal-strength icons, weakest → strongest (used by `{signal}`) |
+| `icon-wifi` | string | — | Icon for a wireless link; falls back to the current `signal-icons` level |
+| `icon-ethernet` | string | — | Icon for a wired link; falls back to the last (strongest) `signal-icons` entry |
+| `icon-disconnected` | string | — | Icon when nothing is connected; falls back to the first (weakest) `signal-icons` entry |
+| `signal-icons` | string array | none | Wi‑Fi signal-strength icons, weakest → strongest (used by `{signal}`) |
 | `interval` | int (s) | global `sys-interval` | Refresh interval override; larger values smooth the speed reading |
 
 ## Placeholders
 
 | Placeholder | Description |
 | --- | --- |
-| `{}` / `{ifname}` | Active interface name (empty while disconnected) |
-| `{ipaddr}` / `{ip}` | IPv4 address of the active interface (empty when unaddressed) |
-| `{ssid}` / `{essid}` | SSID of the associated wireless network (empty on wired links) |
+| `{}` / `{ifname}` | Active interface name (`none` while disconnected) |
+| `{ipaddr}` / `{ip}` | IPv4 address of the active interface (`none` disconnected, `n/a` when unaddressed) |
+| `{ssid}` / `{essid}` | SSID of the associated wireless network (`none` disconnected, `n/a` on wired links) |
 | `{signal}` | Signal-strength icon picked from `signal-icons` (empty when unavailable) |
 | `{strength}` / `{signal-percent}` | Signal strength as a percentage (0–100) |
 | `{status}` | `connected` or `disconnected` |
-| `{type}` | `wifi` or `ethernet` (empty while disconnected / unknown) |
+| `{type}` | `wifi` or `ethernet` (`none` while disconnected, `unknown` if undetected) |
 | `{icon}` | Icon for the current state (`icon-wifi` / `icon-ethernet` / `icon-disconnected`) |
-| `{down}` | Current download speed (alt format only) |
-| `{up}` | Current upload speed (alt format only) |
+| `{down}` | Current download speed |
+| `{up}` | Current upload speed |
 
 Signal strength is read from the wireless-extensions interface and smoothed
 over a few samples so the icon does not flap between adjacent levels (it is

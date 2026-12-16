@@ -910,20 +910,9 @@ static void defaults_into(MangoConfig *cfg) {
   snprintf(cfg->network_format, sizeof(cfg->network_format), "%s",
            "{ifname}");
   cfg->network_format_disconnected[0] = '\0';
-  snprintf(cfg->network_icon_wifi, sizeof(cfg->network_icon_wifi), "%s",
-           "󰖩");
-  snprintf(cfg->network_icon_ethernet, sizeof(cfg->network_icon_ethernet),
-           "%s", "󰈀");
-  snprintf(cfg->network_icon_disconnected,
-           sizeof(cfg->network_icon_disconnected), "%s", "󰖪");
-  static const char *network_signal_icons[] = {"󰤯", "󰤟", "󰤢", "󰤥", "󰤨"};
+  cfg->network_icon_wifi[0] = cfg->network_icon_ethernet[0] =
+      cfg->network_icon_disconnected[0] = '\0';
   cfg->network_signal_icon_count = 0;
-  for (size_t i = 0;
-       i < sizeof(network_signal_icons) / sizeof(network_signal_icons[0]) &&
-       cfg->network_signal_icon_count < MANGOBAR_MAX_ICONS;
-       i++)
-    snprintf(cfg->network_signal_icons[cfg->network_signal_icon_count++], 16,
-             "%s", network_signal_icons[i]);
   snprintf(cfg->hide_clients_format, sizeof(cfg->hide_clients_format), "%s",
            "{}");
   MangoBatteryCfg *bc0 = &cfg->batteries[0];
