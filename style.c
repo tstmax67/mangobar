@@ -247,7 +247,8 @@ static int resolve_color_value(const StyleSheet *ss, const char *val,
     snprintf(out, outsz, "#00000000");
     return 1;
   }
-  if (strncmp(p, "mix(", 4) == 0 || strncmp(p, "shade(", 6) == 0) {
+  if (strncmp(p, "mix(", 4) == 0 || strncmp(p, "shade(", 6) == 0 ||
+      strncmp(p, "alpha(", 6) == 0) {
     uint32_t fc;
     if (!parse_color_token(ss, p, &fc, 0))
       return 0;
@@ -390,6 +391,25 @@ static int parse_color_token(const StyleSheet *ss, const char *tok,
     return 0;
   while (*tok && isspace((unsigned char)*tok))
     tok++;
+  if (strncmp(tok, "alpha(", 6) == 0) {
+    // alpha(<color>, <factor>): multiply the color's opacity
+    const char *start = tok + 6, *p = start;
+    for (int d = 0; *p && (d || *p != ',') ; p++)
+      d += *p == '(' ? 1 : *p == ')' ? -1 : 0;
+    char cbuf[96];
+    size_t n = (size_t)(p - start);
+    uint32_t base;
+    if (*p != ',' || n >= sizeof(cbuf))
+      return 0;
+    memcpy(cbuf, start, n);
+    cbuf[n] = '\0';
+    if (!parse_color_token(ss, cbuf, &base, depth + 1))
+      return 0;
+    double a = (base & 0xff) * atof(p + 1);
+    a = a > 255 ? 255 : a > 0 ? a : 0;
+    *out = (base & ~0xffu) | (uint32_t)(a + 0.5);
+    return 1;
+  }
   if (strncmp(tok, "shade(", 6) == 0) {
     // shade(<color>, <factor>): factor > 1 lightens, < 1 darkens
     const char *p = tok + 6, *comma = NULL;
@@ -1731,9 +1751,11 @@ static int match_classes(const char *sel, const char *const *classes, int count,
       p += *p == ':' ? 6 : 5;
       continue;
     }
-    if (strncmp(p, ":not(.", 6) == 0) {
+    // The selector parser drops the colon of a leading ":not"
+    if (strncmp(p, ":not(.", 6) == 0 ||
+        (p == sel && strncmp(p, "not(.", 5) == 0)) {
       negate = true;
-      p += 6;
+      p += *p == ':' ? 6 : 5;
     } else if (*p == '.') {
       p++;
     }

@@ -1981,8 +1981,15 @@ static int class_count(const ModuleEntry *e) {
 
 // Add the state classes of module `id` and apply their CSS rules
 static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
-  static ModuleStyle styles[M_BATTERY + MANGOBAR_MAX_BATTERIES];
-  const char *css = NULL;
+  static ModuleStyle styles[M_BATTERY + MANGOBAR_MAX_BATTERIES +
+                            M_CUSTOM + MANGOBAR_MAX_CUSTOM];
+  if (e->is_tray || !e->st || !e->module || strcmp(e->module, "tags") == 0 ||
+      id < 0 || id >= (int)LENGTH(styles))
+    return;
+  // CSS name of the module
+  const char *css = strcmp(e->module, "clock.date") == 0      ? "clock"
+                    : strncmp(e->module, "battery#", 8) == 0 ? "battery"
+                                                             : e->module;
   if (id >= M_BATTERY && id < M_BATTERY + MANGOBAR_MAX_BATTERIES) {
     int bi = id - M_BATTERY;
     const char *status = bar->battery_status[bi];
@@ -1990,7 +1997,6 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
         threshold_state(e->module, bar->battery_pct[bi], true);
     if (!state) // battery#<device> inherits the "battery" states
       state = threshold_state("battery", bar->battery_pct[bi], true);
-    css = "battery";
     add_class(e, state);
     if (strncmp(status, "Charging", 8) == 0)
       add_class(e, "charging");
@@ -2002,7 +2008,6 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
       add_class(e, "plugged");
   } else if (id == M_CPU || id == M_MEM || id == M_BRIGHTNESS ||
              id == M_WIREPLUMBER) {
-    css = e->module;
     add_class(e, threshold_state(css,
                                  id == M_CPU          ? bar->cpu_pct
                                  : id == M_MEM        ? bar->mem_pct
@@ -2010,8 +2015,6 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
                                                       : bar->wireplumber_pct,
                                  false));
   }
-  if (!css || !class_count(e))
-    return;
   styles[id] = *e->st;
   apply_css_resolved(&styles[id],
                      style_resolve_classes(&g_style_sheet, css, e->hover_states,
@@ -7377,6 +7380,12 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css(&rt->st_tags[2], "tags", "urgent");
   apply_css(&rt->st_tags[3], "tags", "empty");
   apply_css(&rt->st_tags[4], "tags", "inactive");
+  static const char *const names[5] = {"active", "occupied", "urgent", "empty",
+                                       "inactive"};
+  for (int i = 0; i < 5; i++) // "#tags:not(.x)"
+    apply_css_resolved(&rt->st_tags[i],
+                       style_resolve_classes(&g_style_sheet, "tags", &names[i],
+                                             1, false));
   // Waybar-style aliases (#workspaces, #workspaces button:hover): overlay only
   // the #workspaces rules so the "*" defaults don't clobber the #tags styles.
   apply_css_resolved(&rt->st_tags[0],
@@ -7406,15 +7415,16 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     static const char *const tag_states[5] = {"active", "occupied", "urgent",
                                               "empty", "inactive"};
     for (int i = 0; i < 5; i++) {
-      char sn[32];
-      snprintf(sn, sizeof(sn), "%s:hover", tag_states[i]);
-      Style a = style_resolve_state_only(&g_style_sheet, "tags", sn);
-      Style b = style_resolve_state_only(&g_style_sheet, "workspaces", sn);
+      const char *cls = tag_states[i];
+      Style a = style_resolve_classes(&g_style_sheet, "tags", &cls, 1, true);
+      Style b =
+          style_resolve_classes(&g_style_sheet, "workspaces", &cls, 1, true);
       rt->st_tag_state_hover_css[i] = style_overlay(&a, &b);
-      Style c = style_resolve_state_only(&g_style_sheet, "tags", tag_states[i]);
+      Style c = style_resolve_classes(&g_style_sheet, "tags", &cls, 1, false);
       Style d =
-          style_resolve_state_only(&g_style_sheet, "workspaces", tag_states[i]);
+          style_resolve_classes(&g_style_sheet, "workspaces", &cls, 1, false);
       rt->st_tag_state_css[i] = style_overlay(&c, &d);
+      apply_css_resolved(&rt->st_tags[i], d); // "#workspaces:not(.x)"
     }
   }
   apply_css(&rt->st_layout, "layout", NULL);
