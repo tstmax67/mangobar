@@ -1654,6 +1654,56 @@ void style_mask(Style *dst, const Style *by) {
   dst->border_c_set &= (unsigned char)~by->border_c_set;
 }
 
+// Number of class conditions in `sel` if it matches, else 0.
+static int match_classes(const char *sel, const char *const *classes, int count,
+                         bool hover) {
+  int spec = 0;
+  bool is_hover = false;
+  for (const char *p = sel; *p;) {
+    bool negate = false;
+    if (strncmp(p, ":hover", 6) == 0 || (p == sel && strcmp(p, "hover") == 0)) {
+      is_hover = true;
+      p += *p == ':' ? 6 : 5;
+      continue;
+    }
+    if (strncmp(p, ":not(.", 6) == 0) {
+      negate = true;
+      p += 6;
+    } else if (*p == '.') {
+      p++;
+    }
+    size_t len = strcspn(p, ".:)");
+    if (!len)
+      return 0;
+    bool found = false;
+    for (int i = 0; i < count; i++)
+      if (strlen(classes[i]) == len && strncmp(classes[i], p, len) == 0)
+        found = true;
+    if (found == negate)
+      return 0;
+    p += len;
+    if (negate && *p++ != ')')
+      return 0;
+    spec++;
+  }
+  return is_hover == hover ? spec : 0;
+}
+
+Style style_resolve_classes(const StyleSheet *ss, const char *module,
+                            const char *const *classes, int count,
+                            bool hover) {
+  Style s = {0};
+  // More class conditions win, then file order
+  for (int spec = 1; spec <= 4; spec++)
+    for (int i = 0; i < ss->rule_count; i++) {
+      const StyleRule *r = &ss->rules[i];
+      if (!r->parent[0] && strcmp(r->module, module) == 0 &&
+          match_classes(r->state, classes, count, hover) == spec)
+        apply_rule(&s, r);
+    }
+  return s;
+}
+
 Style style_resolve(const StyleSheet *ss, const char *module,
                     const char *state) {
   Style s = {0};

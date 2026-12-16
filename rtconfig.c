@@ -438,6 +438,32 @@ static MangoBatteryCfg *find_battery(const char *name) {
   return bc;
 }
 
+// "states": { "<class>": <threshold>, ... } of every module object
+static void parse_states(cJSON *root, MangoConfig *cfg) {
+  cJSON *m, *v;
+  cJSON_ArrayForEach(m, root) {
+    cJSON *states = cJSON_GetObjectItemCaseSensitive(m, "states");
+    if (!m->string || !cJSON_IsObject(states))
+      continue;
+    const char *module = strcmp(m->string, "memory") == 0      ? "mem"
+                         : strcmp(m->string, "backlight") == 0 ? "brightness"
+                                                               : m->string;
+    int n = 0; // replace entries inherited from an earlier config
+    for (int i = 0; i < cfg->state_count; i++)
+      if (strcmp(cfg->states[i].module, module) != 0)
+        cfg->states[n++] = cfg->states[i];
+    cJSON_ArrayForEach(v, states) {
+      if (!cJSON_IsNumber(v) || n >= MANGOBAR_MAX_STATES)
+        continue;
+      MangoState *st = &cfg->states[n++];
+      snprintf(st->module, sizeof(st->module), "%s", module);
+      snprintf(st->name, sizeof(st->name), "%s", v->string);
+      st->value = v->valueint;
+    }
+    cfg->state_count = n;
+  }
+}
+
 static void parse_battery_module(cJSON *m, MangoBatteryCfg *bc) {
   cfg_str(m, "format", bc->fmt, sizeof(bc->fmt));
   if (strcmp(bc->name, "battery") == 0)
@@ -985,6 +1011,7 @@ const char *mango_config_find_default(char *buf, size_t sz) {
 static int parse_object_into(cJSON *root, MangoConfig *cfg) {
   MangoConfig *saved = parse_target;
   parse_target = cfg;
+  parse_states(root, cfg);
   cJSON *v;
   if ((v = cJSON_GetObjectItemCaseSensitive(root, "height")) &&
       cJSON_IsNumber(v))

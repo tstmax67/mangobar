@@ -67,6 +67,15 @@ typedef struct {
   int count;
 } IconSet;
 
+#define MANGOBAR_MAX_STATES 256
+
+// One "states" entry of a module: class `name` with its threshold
+typedef struct {
+  char module[40];
+  char name[32];
+  int value;
+} MangoState;
+
 // Per-instance battery module ("battery" + "battery#<device>")
 typedef struct {
   char name[40]; // module name used for hotspots/actions: "battery" or "battery#BAT0"
@@ -162,6 +171,8 @@ typedef struct {
   char hide_clients_format[64];
   MangoBatteryCfg batteries[MANGOBAR_MAX_BATTERIES];
   int battery_count;
+  MangoState states[MANGOBAR_MAX_STATES];
+  int state_count;
   char brightness_icons[MANGOBAR_MAX_ICONS][16];
   int brightness_icon_count;
   IconSet wireplumber_format_icons[WPI_COUNT];

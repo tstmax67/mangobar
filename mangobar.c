@@ -1586,7 +1586,7 @@ typedef struct {
   int tray_icon_size;
   // State names that apply to this entry (e.g. "disconnected"), so that
   // "#module.state:hover" rules can be overlaid while it is hovered.
-  const char *hover_states[3];
+  const char *hover_states[4];
 } ModuleEntry;
 
 typedef struct {
@@ -1704,9 +1704,8 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
         st = &g_rt->st_tags[si];
         if (bar->hover_tag == i) {
           g_rt->st_tags_hover_scratch = *st;
-          // The state's own properties win over the plain "#tags:hover" ones
+          // Order: state:hover > #tags:hover > state > #tags
           Style hs = g_rt->st_tag_hover_css;
-          style_mask(&hs, &g_rt->st_tag_state_css[si]);
           apply_css_resolved(&g_rt->st_tags_hover_scratch, hs);
           // "#tags.active:hover" etc. refine the plain "#tags:hover"
           apply_css_resolved(&g_rt->st_tags_hover_scratch,
@@ -1950,6 +1949,76 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
 static void fit_text_width(const char *text, char *out, size_t outsz,
                            uint32_t avail, uint32_t extra, const char *weight);
 
+// Threshold class for `value`, or NULL. `lowest` picks the lowest threshold
+// >= value (battery), otherwise the highest threshold <= value.
+static const char *threshold_state(const char *module, int value, bool lowest) {
+  const MangoState *best = NULL;
+  for (int i = 0; i < g_cfg.state_count; i++) {
+    const MangoState *s = &g_cfg.states[i];
+    if (strcmp(s->module, module) != 0 ||
+        (lowest ? value > s->value : value < s->value))
+      continue;
+    if (!best || (lowest ? s->value < best->value : s->value > best->value))
+      best = s;
+  }
+  return best ? best->name : NULL;
+}
+
+static void add_class(ModuleEntry *e, const char *name) {
+  for (int i = 0; name && i < 4; i++)
+    if (!e->hover_states[i]) {
+      e->hover_states[i] = name;
+      return;
+    }
+}
+
+static int class_count(const ModuleEntry *e) {
+  int n = 0;
+  while (n < 4 && e->hover_states[n])
+    n++;
+  return n;
+}
+
+// Add the state classes of module `id` and apply their CSS rules
+static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
+  static ModuleStyle styles[M_BATTERY + MANGOBAR_MAX_BATTERIES];
+  const char *css = NULL;
+  if (id >= M_BATTERY && id < M_BATTERY + MANGOBAR_MAX_BATTERIES) {
+    int bi = id - M_BATTERY;
+    const char *status = bar->battery_status[bi];
+    const char *state =
+        threshold_state(e->module, bar->battery_pct[bi], true);
+    if (!state) // battery#<device> inherits the "battery" states
+      state = threshold_state("battery", bar->battery_pct[bi], true);
+    css = "battery";
+    add_class(e, state);
+    if (strncmp(status, "Charging", 8) == 0)
+      add_class(e, "charging");
+    else if (strncmp(status, "Full", 4) == 0)
+      add_class(e, "full");
+    else if (strncmp(status, "Discharging", 11) == 0)
+      add_class(e, "discharging");
+    if (bar->battery_on_ac[bi])
+      add_class(e, "plugged");
+  } else if (id == M_CPU || id == M_MEM || id == M_BRIGHTNESS ||
+             id == M_WIREPLUMBER) {
+    css = e->module;
+    add_class(e, threshold_state(css,
+                                 id == M_CPU          ? bar->cpu_pct
+                                 : id == M_MEM        ? bar->mem_pct
+                                 : id == M_BRIGHTNESS ? bar->brightness_pct
+                                                      : bar->wireplumber_pct,
+                                 false));
+  }
+  if (!css || !class_count(e))
+    return;
+  styles[id] = *e->st;
+  apply_css_resolved(&styles[id],
+                     style_resolve_classes(&g_style_sheet, css, e->hover_states,
+                                           class_count(e), false));
+  e->st = &styles[id];
+}
+
 static int build_module_entries(Bar *bar, const int *order, int count,
                                 ModuleEntry *ents, int max,
                                 char (*texts)[256], char (*names)[96],
@@ -1959,6 +2028,8 @@ static int build_module_entries(Bar *bar, const int *order, int count,
     int first = n;
     n += append_module_entries(bar, order[i], ents + n, max - n, texts, names,
                                text_n, name_n);
+    for (int j = first; j < n; j++)
+      apply_states(bar, order[i], &ents[j]);
     // "#module:hover": overlay the hover rules on the hovered module (only
     // one module is hovered at a time, so one scratch style is enough).
     if (bar->hover_module[0]) {
@@ -1971,23 +2042,17 @@ static int build_module_entries(Bar *bar, const int *order, int count,
           continue;
         // The date entry is "clock.date" but styled by #clock / #clock.date.
         const char *hmod =
-            strcmp(e->module, "clock.date") == 0 ? "clock" : e->module;
+            strcmp(e->module, "clock.date") == 0      ? "clock"
+            : strncmp(e->module, "battery#", 8) == 0 ? "battery"
+                                                     : e->module;
         Style hs = style_resolve_state_only(&g_style_sheet, hmod, "hover");
         hover_st = *e->st;
-        // The state's own properties win over the plain "#module:hover" ones
-        for (int k = 0; k < 3 && e->hover_states[k]; k++) {
-          Style own = style_resolve_state_only(&g_style_sheet, hmod,
-                                               e->hover_states[k]);
-          style_mask(&hs, &own);
-        }
+        // Order: state:hover > #module:hover > state > #module
         apply_css_resolved(&hover_st, hs);
         // "#module.state:hover" (e.g. #network.disconnected:hover) refines it
-        for (int k = 0; k < 3 && e->hover_states[k]; k++) {
-          char sn[64];
-          snprintf(sn, sizeof(sn), "%s:hover", e->hover_states[k]);
-          apply_css_resolved(&hover_st, style_resolve_state_only(
-                                            &g_style_sheet, hmod, sn));
-        }
+        apply_css_resolved(&hover_st, style_resolve_classes(
+                                          &g_style_sheet, hmod, e->hover_states,
+                                          class_count(e), true));
         e->st = &hover_st;
       }
     }

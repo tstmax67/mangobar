@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MANGOBAR_MAX_STYLE_RULES 128
+#define MANGOBAR_MAX_STYLE_RULES 512
 #define MANGOBAR_MAX_SELECTORS 16
 #define MANGOBAR_MAX_VARS 64
 
@@ -98,7 +98,7 @@ typedef struct {
 // One selector rule
 typedef struct {
     char module[32]; // module name, "*" = all
-    char state[32]; // state (active/occupied/urgent/...), empty = none
+    char state[64]; // state (active/occupied/urgent/...), empty = none
     char parent[32]; // scoping ancestor from "#parent #module" / "#parent > #module"
     // #tooltip font overrides carried by a scoped rule (0/empty = unset)
     int tip_font_size;
@@ -176,6 +176,11 @@ Style style_overlay(const Style *base, const Style *over);
 // Unset in `dst` every property that `by` sets, so that overlaying `dst`
 // afterwards leaves those properties alone.
 void style_mask(Style *dst, const Style *by);
+
+// Rules of `module` whose classes (".a", ".a.b", ".a:not(.b)") match the active
+// `classes`. `hover` selects the ":hover" rules instead of the normal ones.
+Style style_resolve_classes(const StyleSheet *ss, const char *module,
+                            const char *const *classes, int count, bool hover);
 
 // Build an fcft font string from CSS font settings.
 // Returns fallback when no font is set. Static buffer.
