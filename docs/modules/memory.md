@@ -18,6 +18,7 @@ Shows memory usage, read from `/proc`.
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `format` | string | `MEM:{}%` | Display format |
+| `unit` | string | `GiB` | Unit for size placeholders: `B`, `KiB`, `MiB`, `GiB`, `TiB` |
 | `interval` | int (s) | global `sys-interval` | Refresh interval override; `0`/omitted uses the global value |
 
 ## Placeholders
@@ -25,6 +26,9 @@ Shows memory usage, read from `/proc`.
 | Placeholder | Description |
 | --- | --- |
 | `{}` / `{percent}` | Memory usage percent |
+| `{swapPercentage}` | Swap in use, percent |
+| `{total}` / `{used}` / `{avail}` | Total / used / available memory (in `unit`) |
+| `{swapTotal}` / `{swapUsed}` / `{swapAvail}` | Total / used / available swap (in `unit`) |
 
 ## Styling
 

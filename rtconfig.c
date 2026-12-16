@@ -699,6 +699,7 @@ static void parse_module_configs(cJSON *root) {
   m = cJSON_GetObjectItemCaseSensitive(root, "memory");
   if (cJSON_IsObject(m)) {
     cfg_str(m, "format", parse_target->mem_format, sizeof(parse_target->mem_format));
+    cfg_str(m, "unit", parse_target->mem_unit, sizeof(parse_target->mem_unit));
     parse_target->mem_interval = cfg_int(m, "interval", parse_target->mem_interval);
     cfg_alt(m, "mem");
     set_action("mem", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "on-click")),
@@ -898,6 +899,7 @@ static void defaults_into(MangoConfig *cfg) {
   snprintf(cfg->title_format, sizeof(cfg->title_format), "%s", "{}");
   snprintf(cfg->cpu_format, sizeof(cfg->cpu_format), "%s", "CPU:{}%");
   snprintf(cfg->mem_format, sizeof(cfg->mem_format), "%s", "MEM:{}%");
+  snprintf(cfg->mem_unit, sizeof(cfg->mem_unit), "GiB");
   snprintf(cfg->clock_time_format, sizeof(cfg->clock_time_format), "%s",
            "%H:%M");
   snprintf(cfg->clock_date_format, sizeof(cfg->clock_date_format), "%s",

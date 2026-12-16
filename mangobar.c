@@ -445,6 +445,41 @@ static void format_int(const char *fmt, int value, const char *icon, char *out,
   format_value(fmt, tmp, icon, out, outsz);
 }
 
+// Memory (kB from /proc/meminfo): total, avail, swap total, swap free.
+static long g_mem_kb[4];
+static bool g_mem_ext; // bar format uses sizes (redraw hash only)
+
+static bool mem_fmt_ext(const char *f) {
+  return f && (strstr(f, "{t") || strstr(f, "{u") || strstr(f, "{a") ||
+               strstr(f, "{s"));
+}
+
+static void format_mem(const char *fmt, int pct, char *out, size_t outsz) {
+  if (!mem_fmt_ext(fmt)) {
+    format_int(fmt, pct, "", out, outsz);
+    return;
+  }
+  const char *u = g_cfg.mem_unit;
+  int prec = strcmp(u, "B") && strcmp(u, "KiB") && strcmp(u, "MiB");
+  double div = !strcmp(u, "B") ? 1.0 / 1024 : !strcmp(u, "KiB") ? 1.0
+             : !strcmp(u, "MiB") ? 1024.0 : !strcmp(u, "TiB") ? 1073741824.0
+             : 1048576.0; // GiB (default)
+  long t = g_mem_kb[0], a = g_mem_kb[1], st = g_mem_kb[2], sf = g_mem_kb[3];
+  double v[6] = {t / div, (t - a) / div, a / div,
+                 st / div, (st - sf) / div, sf / div};
+  char b[6][24], sp[8], p[16];
+  for (int i = 0; i < 6; i++)
+    snprintf(b[i], sizeof(b[i]), "%.*f", prec, v[i]);
+  snprintf(sp, sizeof(sp), "%ld", st ? (st - sf) * 100 / st : 0L);
+  snprintf(p, sizeof(p), "%d", pct);
+  const FmtArg args[] = {{"{}", p},           {"{percent}", p},
+                         {"{swapPercentage}", sp}, {"{total}", b[0]},
+                         {"{swapTotal}", b[3]},    {"{used}", b[1]},
+                         {"{swapUsed}", b[4]},     {"{avail}", b[2]},
+                         {"{swapAvail}", b[5]}};
+  format_expand(fmt, args, LENGTH(args), out, outsz);
+}
+
 // Battery format: {percent}, {icon}, {status}, {ac} (plug icon), {power} (W)
 static void format_battery(const char *fmt, int percent, const char *status,
                            const char *icon, const char *ac, double watts,
@@ -1940,8 +1975,7 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     break;
   case M_MEM:
     dst = texts[(*text_n)++];
-    format_int(module_fmt("mem", g_cfg.mem_format, bar), bar->mem_pct, "", dst,
-               256);
+    format_mem(module_fmt("mem", g_cfg.mem_format, bar), bar->mem_pct, dst, 256);
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_mem, .module = "mem",
                               .tag = -1};
     break;
@@ -4951,7 +4985,7 @@ static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
   } else if (!strcmp(m, "mem")) {
     if (!fmt)
       return false;
-    format_int(fmt, bar->mem_pct, "", out, n);
+    format_mem(fmt, bar->mem_pct, out, n);
   } else if (!strcmp(m, "brightness")) {
     if (!fmt)
       return false;
@@ -7279,10 +7313,16 @@ static void update_mem(void) {
     long total = 0, avail = 0;
     const char *p = strstr(mbuf, "MemTotal:");
     if (p)
-      sscanf(p + 9, "%ld", &total);
+      total = strtol(p + 9, NULL, 10);
     p = strstr(mbuf, "MemAvailable:");
     if (p)
-      sscanf(p + 13, "%ld", &avail);
+      avail = strtol(p + 13, NULL, 10);
+    g_mem_ext = mem_fmt_ext(g_cfg.mem_format);
+    g_mem_kb[0] = total, g_mem_kb[1] = avail;
+    p = strstr(p ? p : mbuf, "SwapTotal:");
+    g_mem_kb[2] = p ? strtol(p + 10, NULL, 10) : 0;
+    p = p ? strstr(p, "SwapFree:") : NULL;
+    g_mem_kb[3] = p ? strtol(p + 9, NULL, 10) : 0;
     int pct = total ? (int)(100 - (avail * 100 / total)) : 0;
     Bar *b;
     wl_list_for_each(b, &bar_list, link) b->mem_pct = pct;
@@ -7343,7 +7383,7 @@ static uint64_t bar_poll_hash(const Bar *b, const MangoConfig *cfg) {
 #define HSTR(x) h = fnv_mix(h, (x), strlen(x) + 1)
   long rx = lround(b->net_rx_kbps * 100.0), tx = lround(b->net_tx_kbps * 100.0);
   long ld = lround(b->cpu_load * 100.0);
-  HMIX(b->cpu_pct); HMIX(ld); HMIX(b->mem_pct);
+  HMIX(b->cpu_pct); HMIX(ld); HMIX(b->mem_pct); long mk[2] = {g_mem_ext ? g_mem_kb[1] >> 10 : 0, g_mem_ext ? g_mem_kb[3] >> 10 : 0}; HMIX(mk);
   HMIX(b->brightness_pct); HMIX(b->wireplumber_pct);
   HMIX(b->wireplumber_muted); HMIX(b->wireplumber_available);
   HMIX(b->wireplumber_bt); HMIX(b->wireplumber_kind);
