@@ -76,8 +76,23 @@ static double ease(const Easing *e, double t) {
     double s = floor(t * e->steps) + (e->step_start ? 1 : 0);
     return s / e->steps;
   }
-  double lo = 0, hi = 1, m = t;
-  for (int i = 0; i < 24; i++) { // solve x(m) = t by bisection
+  if (e->x1 == e->y1 && e->x2 == e->y2) // linear
+    return t;
+  double m = t;
+  for (int i = 0; i < 4; i++) { // Newton: converges in 1-3 steps
+    double x = bezier(e->x1, e->x2, m) - t;
+    if (fabs(x) < 1e-6)
+      return bezier(e->y1, e->y2, m);
+    double u = 1 - m;
+    double d = 3 * u * u * e->x1 + 6 * u * m * (e->x2 - e->x1) +
+               3 * m * m * (1 - e->x2);
+    if (fabs(d) < 1e-6)
+      break;
+    m -= x / d;
+  }
+  double lo = 0, hi = 1;
+  m = t;
+  for (int i = 0; i < 20; i++) { // fallback: bisection
     m = (lo + hi) / 2;
     if (bezier(e->x1, e->x2, m) < t)
       lo = m;

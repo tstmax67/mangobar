@@ -20,6 +20,9 @@
 #include <poll.h>
 #include <limits.h>
 #include <sys/inotify.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <pthread.h>
 // libwireplumber's module.h has a stray ';' after G_DECLARE_FINAL_TYPE, which
 // -Wpedantic reports; it is not ours to fix.
@@ -736,7 +739,6 @@ typedef struct Bar {
   TrayHotspot tray_hotspots[MAX_TRAY_HOTSPOTS];
   int tray_hotspot_count;
   pixman_image_t *cache;
-  pixman_image_t *w_fg, *w_mask, *w_bg;
   uint32_t cache_w, cache_h;
   bool paint_all;
   bool commit_pending;
@@ -751,9 +753,12 @@ typedef struct Bar {
   size_t buf_size[MANGOBAR_BUF_POOL];
   bool buf_busy[MANGOBAR_BUF_POOL];
   int buf_next;
+  uint64_t buf_used_ms[MANGOBAR_BUF_POOL]; // last commit, for idle trim
+  int buf_stale[MANGOBAR_BUF_POOL][4]; // x0,y0,x1,y1 differing from cache
   BarBufTag buf_tag[MANGOBAR_BUF_POOL];
   AnimState anim;
   uint64_t anim_drawn_ms; // time of the last draw, paces animation frames
+  uint64_t poll_hash;     // hash of polled values at the last interval redraw
   struct wl_list link;
 } Bar;
 
@@ -946,6 +951,66 @@ static struct {
 static int custom_signal_count;
 static int signal_fd = -1;
 
+// Polled modules that are placed on at least one active bar. Backends and
+// polling for modules nobody shows are never started.
+enum {
+  USE_CPU = 1 << 0, USE_MEM = 1 << 1, USE_NET = 1 << 2, USE_BACKLIGHT = 1 << 3,
+  USE_VOLUME = 1 << 4, USE_BATTERY = 1 << 5, USE_CLOCK = 1 << 6,
+  USE_TRAY = 1 << 7,
+};
+static unsigned g_used;
+
+// Not time(): its coarse clock can still report the previous second right
+// after a deadline computed from the precise clock has passed.
+static time_t wall_sec(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return ts.tv_sec;
+}
+
+// Pango (tooltip / menu text) pulls in fontconfig, harfbuzz and a font map
+// that stay resident after the tooltip is gone. Track use so they can be
+// released once the tooltip/menu has been idle for a while.
+#define PANGO_IDLE_MS 30000 // longer: fewer costly font map rebuilds
+static uint64_t g_pango_ms;
+static bool g_pango_live;
+static PangoLayout *tracked_layout(cairo_t *cr) {
+  g_pango_ms = now_ms();
+  g_pango_live = true;
+  return pango_cairo_create_layout(cr);
+}
+
+// Unmap clean file-backed pages (library code/rodata) from this process.
+// They stay in the page cache and fault back in on demand. Only read-only
+// private mappings with no copy-on-write pages are touched (never RELRO that
+// was modified by relocation).
+static void drop_clean_file_pages(void) {
+  FILE *f = fopen("/proc/self/smaps", "r");
+  if (!f)
+    return;
+  char line[512];
+  unsigned long lo = 0, hi = 0;
+  bool cand = false;
+  while (fgets(line, sizeof(line), f)) {
+    unsigned long a, b;
+    char perms[8];
+    int off = 0;
+    if (sscanf(line, "%lx-%lx %7s %*x %*s %*s %n", &a, &b, perms, &off) >= 3 &&
+        off > 0) {
+      lo = a;
+      hi = b;
+      cand = perms[1] == '-' && perms[3] == 'p' && line[off] == '/';
+    } else if (cand && strncmp(line, "Anonymous:", 10) == 0) {
+      long kb = 0;
+      sscanf(line + 10, "%ld", &kb);
+      if (kb == 0)
+        madvise((void *)lo, hi - lo, MADV_DONTNEED);
+      cand = false;
+    }
+  }
+  fclose(f);
+}
+
 // Hot reload (check "Hot reload" at the bottom)
 static char g_cfg_file[512]; // config file in use; "" = built-in default
 static char g_opt_css[512];  // -s override; "" = none
@@ -970,9 +1035,15 @@ static char ipc_buf[65536];
 static size_t ipc_buf_len = 0;
 
 // IPC debug log: enabled with MANGOBAR_LOG_IPC=1
+static inline bool ipc_log_on(void) {
+  static int on = -1;
+  if (on < 0)
+    on = getenv("MANGOBAR_LOG_IPC") != NULL;
+  return on;
+}
 #define IPC_LOG(...)                                                           \
   do {                                                                         \
-    if (getenv("MANGOBAR_LOG_IPC")) {                                          \
+    if (ipc_log_on()) {                                                        \
       struct timespec ts;                                                      \
       clock_gettime(CLOCK_MONOTONIC, &ts);                                     \
       fprintf(stderr, "[%ld.%03ld] ", (long)ts.tv_sec,                        \
@@ -982,15 +1053,6 @@ static size_t ipc_buf_len = 0;
   } while (0)
 
 // ========== Wayland buffers ==========
-static void wl_buffer_release(void *data, struct wl_buffer *wl_buffer) {
-  static unsigned long released;
-  IPC_LOG("[buf] release #%lu\n", ++released);
-  wl_buffer_destroy(wl_buffer);
-}
-static const struct wl_buffer_listener wl_buffer_listener = {
-    .release = wl_buffer_release,
-};
-
 static int allocate_shm_file(size_t size) {
   int fd = memfd_create("mangobar", MFD_CLOEXEC);
   if (fd < 0)
@@ -1000,6 +1062,106 @@ static int allocate_shm_file(size_t size) {
     return -1;
   }
   return fd;
+}
+
+// Small cache of shm-backed buffers for the tooltip and menu surfaces, so
+// hovering menu items does not create a memfd + mmap + pool per redraw.
+// Slots idle for SHM_IDLE_MS are freed, so nothing stays resident.
+#define SHM_SLOTS 8
+#define SHM_IDLE_MS 5000
+typedef struct {
+  struct wl_buffer *buf;
+  void *data;
+  size_t size;
+  uint32_t w, h, stride;
+  bool busy;
+  uint64_t last_use;
+} ShmSlot;
+static ShmSlot shm_slots[SHM_SLOTS];
+
+static void shm_slot_free(ShmSlot *s) {
+  if (s->buf)
+    wl_buffer_destroy(s->buf); // legal even if still attached
+  if (s->data)
+    munmap(s->data, s->size);
+  memset(s, 0, sizeof(*s));
+}
+
+static void shm_slot_release(void *data, struct wl_buffer *b) {
+  for (int i = 0; i < SHM_SLOTS; i++)
+    if (shm_slots[i].buf == b)
+      shm_slots[i].busy = false;
+}
+static const struct wl_buffer_listener shm_slot_listener = {
+    .release = shm_slot_release,
+};
+
+// Returns a zeroed, ready-to-draw buffer marked busy; NULL on failure.
+static ShmSlot *shm_acquire(uint32_t w, uint32_t h, uint32_t stride) {
+  ShmSlot *pick = NULL;
+  for (int i = 0; i < SHM_SLOTS; i++) {
+    ShmSlot *c = &shm_slots[i];
+    if (c->buf && !c->busy && c->w == w && c->h == h && c->stride == stride) {
+      pick = c; // exact reuse
+      break;
+    }
+  }
+  if (!pick) {
+    ShmSlot *victim = NULL;
+    for (int i = 0; i < SHM_SLOTS && !victim; i++)
+      if (!shm_slots[i].buf)
+        victim = &shm_slots[i];
+    for (int i = 0; i < SHM_SLOTS && !victim; i++)
+      if (!shm_slots[i].busy)
+        victim = &shm_slots[i];
+    if (!victim) { // everything in flight: evict least recently used
+      victim = &shm_slots[0];
+      for (int i = 1; i < SHM_SLOTS; i++)
+        if (shm_slots[i].last_use < victim->last_use)
+          victim = &shm_slots[i];
+    }
+    shm_slot_free(victim);
+    size_t size = (size_t)stride * h;
+    if (!size)
+      return NULL;
+    int fd = allocate_shm_file(size);
+    if (fd < 0)
+      return NULL;
+    void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) {
+      close(fd);
+      return NULL;
+    }
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size);
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(
+        pool, 0, (int32_t)w, (int32_t)h, (int32_t)stride,
+        WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    if (!buf) {
+      munmap(data, size);
+      return NULL;
+    }
+    wl_buffer_add_listener(buf, &shm_slot_listener, NULL);
+    victim->buf = buf;
+    victim->data = data;
+    victim->size = size;
+    victim->w = w;
+    victim->h = h;
+    victim->stride = stride;
+    pick = victim;
+  } else {
+    memset(pick->data, 0, pick->size); // fresh buffers are zeroed too
+  }
+  pick->busy = true;
+  pick->last_use = now_ms();
+  return pick;
+}
+
+static void shm_cache_trim(uint64_t now) {
+  for (int i = 0; i < SHM_SLOTS; i++)
+    if (shm_slots[i].buf && now - shm_slots[i].last_use >= SHM_IDLE_MS)
+      shm_slot_free(&shm_slots[i]);
 }
 
 // Create a fully transparent wl_buffer (for the grab layer)
@@ -1624,14 +1786,25 @@ static void truncate_text_to_width(char *dest, const char *src,
   dest[0] = '\0';
 }
 
+// localtime() re-stats /etc/localtime on every call; cache it per second.
+static const struct tm *cached_tm(void) {
+  static time_t last = (time_t)-1;
+  static struct tm tmv;
+  time_t now = wall_sec();
+  if (now != last) {
+    last = now;
+    localtime_r(&now, &tmv);
+  }
+  return &tmv;
+}
+
 // Fill entries for one module id; returns the number of entries added.
 static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                                  char (*texts)[256], char (*names)[96],
                                  int *text_n, int *name_n) {
   int n = 0;
   char *dst;
-  time_t now = time(NULL);
-  struct tm *tm = localtime(&now);
+  const struct tm *tm = cached_tm();
 
   // Custom modules use ids M_CUSTOM + index, so they can't be matched by a
   // single switch case; handle them before the fixed-module switch.
@@ -2312,6 +2485,62 @@ static void entry_signature(const Bar *bar, const ModuleEntry *e, char *ident,
   }
 }
 
+// Work layers (fg/mask/bg), shared by all bars of one size and only alive while
+// drawing. They are calloc'd (untouched pages cost no RAM), and freed after
+// SCRATCH_IDLE_MS without use.
+#define SCRATCH_SLOTS 2
+#define SCRATCH_IDLE_MS 3000
+typedef struct {
+  uint32_t w, h;
+  uint64_t last_use;
+  pixman_image_t *fg, *mask, *bg;
+} Scratch;
+static Scratch g_scratch[SCRATCH_SLOTS];
+
+static void scratch_free(Scratch *s) {
+  if (s->fg)
+    pixman_image_unref(s->fg);
+  if (s->mask)
+    pixman_image_unref(s->mask);
+  if (s->bg)
+    pixman_image_unref(s->bg);
+  *s = (Scratch){0};
+}
+
+static Scratch *scratch_get(uint32_t w, uint32_t h) {
+  static int victim;
+  Scratch *s = NULL;
+  uint64_t now = now_ms();
+  for (int i = 0; i < SCRATCH_SLOTS; i++) {
+    if (g_scratch[i].w == w && g_scratch[i].h == h) {
+      g_scratch[i].last_use = now;
+      return &g_scratch[i];
+    }
+    if (!s && !g_scratch[i].w)
+      s = &g_scratch[i];
+  }
+  if (!s) {
+    s = &g_scratch[victim];
+    victim = (victim + 1) % SCRATCH_SLOTS;
+  }
+  scratch_free(s);
+  uint32_t mstride = (w + 3) & ~3u; // A8 rows only need 1 byte per pixel
+  s->fg = pixman_image_create_bits(PIXMAN_a8r8g8b8, (int)w, (int)h, NULL,
+                                   (int)(w * 4));
+  s->mask = pixman_image_create_bits(PIXMAN_a8, (int)w, (int)h, NULL,
+                                     (int)mstride);
+  s->bg = pixman_image_create_bits(PIXMAN_a8r8g8b8, (int)w, (int)h, NULL,
+                                   (int)(w * 4));
+  if (!s->fg || !s->mask || !s->bg) {
+    scratch_free(s);
+    return NULL;
+  }
+  s->w = w;
+  s->h = h;
+  s->last_use = now;
+  return s;
+}
+
 static pixman_image_t *render_entry_raster(Bar *bar, const LaidEntry *le,
                                            uint32_t y, uint32_t buf_h,
                                            int scale, int top) {
@@ -2322,13 +2551,16 @@ static pixman_image_t *render_entry_raster(Bar *bar, const LaidEntry *le,
   if (x1 <= x0 || h <= 0)
     return NULL;
   int w = x1 - x0;
+  Scratch *sc = scratch_get(bar->width, bar->height);
+  if (!sc)
+    return NULL;
   pixman_box32_t box = {x0, y0, x1, y0 + h};
-  clear_box(bar->w_bg, box.x1, box.y1, box.x2, box.y2);
-  clear_box(bar->w_fg, box.x1, box.y1, box.x2, box.y2);
-  clear_box(bar->w_mask, box.x1, box.y1, box.x2, box.y2);
+  clear_box(sc->bg, box.x1, box.y1, box.x2, box.y2);
+  clear_box(sc->fg, box.x1, box.y1, box.x2, box.y2);
+  clear_box(sc->mask, box.x1, box.y1, box.x2, box.y2);
 
   bar_bg_cr = NULL;
-  uint32_t *bgdata = (uint32_t *)pixman_image_get_data(bar->w_bg);
+  uint32_t *bgdata = (uint32_t *)pixman_image_get_data(sc->bg);
   if (bgdata) {
     cairo_surface_t *cs = cairo_image_surface_create_for_data(
         (unsigned char *)bgdata, CAIRO_FORMAT_ARGB32, bar->width, bar->height,
@@ -2342,11 +2574,11 @@ static pixman_image_t *render_entry_raster(Bar *bar, const LaidEntry *le,
   }
 
   if (le->e.is_tray)
-    paint_tray_entry(bar, &le->e, &le->g, y, bar->w_fg, bar->w_mask, bar->w_bg,
+    paint_tray_entry(bar, &le->e, &le->g, y, sc->fg, sc->mask, sc->bg,
                      buf_h);
   else
     paint_module(bar, le->e.module, le->e.tag, le->e.text, le->e.st, &le->g, y,
-                 bar->w_fg, bar->w_mask, bar->w_bg, buf_h);
+                 sc->fg, sc->mask, sc->bg, buf_h);
 
   if (bar_bg_cr) {
     cairo_destroy(bar_bg_cr);
@@ -2358,10 +2590,10 @@ static pixman_image_t *render_entry_raster(Bar *bar, const LaidEntry *le,
   if (!raster)
     return NULL;
   clear_box(raster, 0, 0, w, h);
-  pixman_image_composite32(PIXMAN_OP_OVER, bar->w_bg, NULL, raster, x0, y0, 0,
+  pixman_image_composite32(PIXMAN_OP_OVER, sc->bg, NULL, raster, x0, y0, 0,
                            0, 0, 0, w, h);
-  pixman_image_set_alpha_map(bar->w_fg, bar->w_mask, 0, 0);
-  pixman_image_composite32(PIXMAN_OP_OVER, bar->w_fg, bar->w_mask, raster, x0,
+  pixman_image_set_alpha_map(sc->fg, sc->mask, 0, 0);
+  pixman_image_composite32(PIXMAN_OP_OVER, sc->fg, sc->mask, raster, x0,
                            y0, x0, y0, 0, 0, w, h);
   return raster;
 }
@@ -2399,14 +2631,7 @@ static void animate_entries(Bar *bar, char group, ModuleEntry *ents, int n,
 static void bar_free_layers(Bar *bar) {
   if (bar->cache)
     pixman_image_unref(bar->cache);
-  if (bar->w_fg)
-    pixman_image_unref(bar->w_fg);
-  if (bar->w_mask)
-    pixman_image_unref(bar->w_mask);
-  if (bar->w_bg)
-    pixman_image_unref(bar->w_bg);
   bar->cache = NULL;
-  bar->w_fg = bar->w_mask = bar->w_bg = NULL;
   bar->cache_w = bar->cache_h = 0;
 }
 
@@ -2437,6 +2662,50 @@ static const struct wl_buffer_listener bar_buffer_listener = {
     .release = bar_buffer_release,
 };
 
+// Create buffer i of the pool; marks it fully stale. Buffers beyond the first
+// are only created when the previous one is still held by the compositor.
+static bool bar_buf_create(Bar *bar, int i) {
+  int fd = allocate_shm_file(bar->bufsize);
+  if (fd < 0)
+    return false;
+  void *data =
+      mmap(NULL, bar->bufsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (data == MAP_FAILED) {
+    close(fd);
+    return false;
+  }
+  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, bar->bufsize);
+  bar->buf[i] = wl_shm_pool_create_buffer(pool, 0, bar->width, bar->height,
+                                          bar->stride, WL_SHM_FORMAT_ARGB8888);
+  wl_shm_pool_destroy(pool);
+  close(fd);
+  if (!bar->buf[i]) {
+    munmap(data, bar->bufsize);
+    return false;
+  }
+  bar->buf_data[i] = data;
+  bar->buf_size[i] = bar->bufsize;
+  bar->buf_busy[i] = false;
+  bar->buf_stale[i][0] = bar->buf_stale[i][1] = 0;
+  bar->buf_stale[i][2] = (int)bar->width;
+  bar->buf_stale[i][3] = (int)bar->height;
+  bar->buf_tag[i].bar = bar;
+  bar->buf_tag[i].idx = i;
+  wl_buffer_add_listener(bar->buf[i], &bar_buffer_listener, &bar->buf_tag[i]);
+  return true;
+}
+
+static void bar_buf_free_one(Bar *bar, int i) {
+  if (bar->buf[i])
+    wl_buffer_destroy(bar->buf[i]);
+  if (bar->buf_data[i])
+    munmap(bar->buf_data[i], bar->buf_size[i]);
+  bar->buf[i] = NULL;
+  bar->buf_data[i] = NULL;
+  bar->buf_size[i] = 0;
+  bar->buf_busy[i] = false;
+}
+
 static bool bar_ensure_layers(Bar *bar) {
   if (bar->cache && bar->cache_w == bar->width && bar->cache_h == bar->height)
     return true;
@@ -2447,59 +2716,18 @@ static bool bar_ensure_layers(Bar *bar) {
   if (bar->width == 0 || bar->height == 0 || bar->bufsize == 0)
     return false;
 
+  // calloc'd: already transparent, and untouched pages stay out of RSS.
   bar->cache = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width,
                                         bar->height, NULL, bar->width * 4);
-  bar->w_fg = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width,
-                                       bar->height, NULL, bar->width * 4);
-  bar->w_mask = pixman_image_create_bits(PIXMAN_a8, bar->width, bar->height,
-                                         NULL, bar->width * 4);
-  bar->w_bg = pixman_image_create_bits(PIXMAN_a8r8g8b8, bar->width,
-                                       bar->height, NULL, bar->width * 4);
-  if (!bar->cache || !bar->w_fg || !bar->w_mask || !bar->w_bg) {
-    bar_free_layers(bar);
+  if (!bar->cache)
     return false;
-  }
-  clear_box(bar->cache, 0, 0, (int)bar->width, (int)bar->height);
-  clear_box(bar->w_fg, 0, 0, (int)bar->width, (int)bar->height);
-  clear_box(bar->w_mask, 0, 0, (int)bar->width, (int)bar->height);
-  clear_box(bar->w_bg, 0, 0, (int)bar->width, (int)bar->height);
   bar->cache_w = bar->width;
   bar->cache_h = bar->height;
 
-  for (int i = 0; i < MANGOBAR_BUF_POOL; i++) {
-    int fd = allocate_shm_file(bar->bufsize);
-    if (fd < 0) {
-      bar_free_buffers(bar);
-      bar_free_layers(bar);
-      return false;
-    }
-    void *data =
-        mmap(NULL, bar->bufsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (data == MAP_FAILED) {
-      close(fd);
-      bar_free_buffers(bar);
-      bar_free_layers(bar);
-      return false;
-    }
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, bar->bufsize);
-    bar->buf[i] = wl_shm_pool_create_buffer(pool, 0, bar->width, bar->height,
-                                            bar->stride,
-                                            WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
-    close(fd);
-    if (!bar->buf[i]) {
-      munmap(data, bar->bufsize);
-      bar_free_buffers(bar);
-      bar_free_layers(bar);
-      return false;
-    }
-    bar->buf_data[i] = data;
-    bar->buf_size[i] = bar->bufsize;
-    bar->buf_busy[i] = false;
-    bar->buf_tag[i].bar = bar;
-    bar->buf_tag[i].idx = i;
-    wl_buffer_add_listener(bar->buf[i], &bar_buffer_listener,
-                           &bar->buf_tag[i]);
+  if (!bar_buf_create(bar, 0)) {
+    bar_free_buffers(bar);
+    bar_free_layers(bar);
+    return false;
   }
   bar->buf_next = 0;
   bar->paint_all = true;
@@ -2512,16 +2740,67 @@ static bool bar_commit(Bar *bar, const DirtyList *dmg) {
   if (dmg->n == 0)
     return true;
   int idx = -1;
-  for (int k = 0; k < MANGOBAR_BUF_POOL; k++) {
-    int i = (bar->buf_next + k) % MANGOBAR_BUF_POOL;
-    if (bar->buf[i] && !bar->buf_busy[i]) {
+  for (int i = 0; i < MANGOBAR_BUF_POOL && idx < 0; i++)
+    if (bar->buf[i] && !bar->buf_busy[i])
+      idx = i; // prefer low indexes so the spare buffer can go idle
+  for (int i = 0; i < MANGOBAR_BUF_POOL && idx < 0; i++)
+    if (!bar->buf[i] && bar_buf_create(bar, i))
       idx = i;
-      break;
-    }
-  }
   if (idx < 0)
     return false;
-  memcpy(bar->buf_data[idx], pixman_image_get_data(bar->cache), bar->bufsize);
+  bar->buf_used_ms[idx] = now_ms();
+  {
+    // Copy only the damaged box (plus whatever this buffer missed earlier).
+    int bx0 = (int)bar->width, by0 = (int)bar->height, bx1 = 0, by1 = 0;
+    for (int i = 0; i < dmg->n; i++) {
+      if (dmg->x0[i] < bx0) bx0 = dmg->x0[i];
+      if (dmg->y0[i] < by0) by0 = dmg->y0[i];
+      if (dmg->x1[i] > bx1) bx1 = dmg->x1[i];
+      if (dmg->y1[i] > by1) by1 = dmg->y1[i];
+    }
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > (int)bar->width) bx1 = (int)bar->width;
+    if (by1 > (int)bar->height) by1 = (int)bar->height;
+    int *st = bar->buf_stale[idx];
+    int cx0 = bx0, cy0 = by0, cx1 = bx1, cy1 = by1;
+    if (st[2] > st[0] && st[3] > st[1]) {
+      if (bx1 <= bx0 || by1 <= by0) {
+        cx0 = st[0]; cy0 = st[1]; cx1 = st[2]; cy1 = st[3];
+      } else {
+        if (st[0] < cx0) cx0 = st[0];
+        if (st[1] < cy0) cy0 = st[1];
+        if (st[2] > cx1) cx1 = st[2];
+        if (st[3] > cy1) cy1 = st[3];
+      }
+    }
+    const uint8_t *src = (const uint8_t *)pixman_image_get_data(bar->cache);
+    uint8_t *dst = bar->buf_data[idx];
+    if (cx1 - cx0 >= (int)bar->width) { // full-width rows are contiguous
+      if (cy1 > cy0)
+        memcpy(dst + (size_t)cy0 * bar->stride, src + (size_t)cy0 * bar->stride,
+               (size_t)(cy1 - cy0) * bar->stride);
+    } else {
+      for (int y = cy0; y < cy1; y++) {
+        size_t o = (size_t)y * bar->stride + (size_t)cx0 * 4;
+        memcpy(dst + o, src + o, (size_t)(cx1 - cx0) * 4);
+      }
+    }
+    st[0] = st[1] = st[2] = st[3] = 0;
+    for (int j = 0; j < MANGOBAR_BUF_POOL; j++) { // other buffers are now stale here
+      if (j == idx || bx1 <= bx0 || by1 <= by0)
+        continue;
+      int *o = bar->buf_stale[j];
+      if (o[2] <= o[0] || o[3] <= o[1]) {
+        o[0] = bx0; o[1] = by0; o[2] = bx1; o[3] = by1;
+      } else {
+        if (bx0 < o[0]) o[0] = bx0;
+        if (by0 < o[1]) o[1] = by0;
+        if (bx1 > o[2]) o[2] = bx1;
+        if (by1 > o[3]) o[3] = by1;
+      }
+    }
+  }
   wl_surface_set_buffer_scale(bar->wl_surface, bar->scale);
   wl_surface_attach(bar->wl_surface, bar->buf[idx], 0, 0);
   for (int i = 0; i < dmg->n; i++) {
@@ -3936,7 +4215,7 @@ static PangoFontDescription *build_menu_font(void) {
 
 static void menu_draw_text(cairo_t *cr, const char *text, double x, double y,
                            double r, double g, double b) {
-  PangoLayout *layout = pango_cairo_create_layout(cr);
+  PangoLayout *layout = tracked_layout(cr);
   PangoFontDescription *fd = build_menu_font();
   pango_layout_set_font_description(layout, fd);
   pango_font_description_free(fd);
@@ -4008,22 +4287,13 @@ static void argb_to_rgb(uint32_t c, double *r, double *g, double *b) {
 static void draw_menu_popup(void) {
   if (!popup.open || !popup.configured)
     return;
-  int fd = allocate_shm_file(popup.bufsize);
-  if (fd < 0)
+  ShmSlot *slot =
+      shm_acquire((uint32_t)popup.buf_width, (uint32_t)popup.buf_height,
+                  (uint32_t)popup.stride);
+  if (!slot)
     return;
-  uint32_t *data = mmap(NULL, popup.bufsize, PROT_READ | PROT_WRITE, MAP_SHARED,
-                        fd, 0);
-  if (data == MAP_FAILED) {
-    close(fd);
-    return;
-  }
-  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, popup.bufsize);
-  struct wl_buffer *buf = wl_shm_pool_create_buffer(
-      pool, 0, popup.buf_width, popup.buf_height, popup.stride,
-      WL_SHM_FORMAT_ARGB8888);
-  wl_buffer_add_listener(buf, &wl_buffer_listener, NULL);
-  wl_shm_pool_destroy(pool);
-  close(fd);
+  uint32_t *data = slot->data;
+  struct wl_buffer *buf = slot->buf;
 
   cairo_surface_t *cs = cairo_image_surface_create_for_data(
       (unsigned char *)data, CAIRO_FORMAT_ARGB32, popup.buf_width,
@@ -4126,7 +4396,7 @@ static void draw_menu_popup(void) {
       menu_draw_text(cr, glyph, MENU_PAD_H, y + 2, lr, lg, lb);
     menu_draw_text(cr, label, tx, y + 2, lr, lg, lb);
     if (n->child_count > 0) {
-      PangoLayout *l = pango_cairo_create_layout(cr);
+      PangoLayout *l = tracked_layout(cr);
       PangoFontDescription *fd = build_menu_font();
       pango_layout_set_font_description(l, fd);
       pango_font_description_free(fd);
@@ -4141,7 +4411,6 @@ static void draw_menu_popup(void) {
 
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
-  munmap(data, popup.bufsize);
 
   wl_surface_attach(popup.surface, buf, 0, 0);
   wl_surface_damage_buffer(popup.surface, 0, 0, popup.buf_width,
@@ -4180,7 +4449,7 @@ static int pango_text_width(const char *text) {
     return 0;
   cairo_surface_t *cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
   cairo_t *cr = cairo_create(cs);
-  PangoLayout *l = pango_cairo_create_layout(cr);
+  PangoLayout *l = tracked_layout(cr);
   PangoFontDescription *fd = build_menu_font();
   pango_layout_set_font_description(l, fd);
   pango_font_description_free(fd);
@@ -4271,22 +4540,13 @@ static void submenu_close(void) {
 static void draw_submenu(void) {
   if (!popup.sub_open || !popup.sub_configured || !popup.sub_node)
     return;
-  int fd = allocate_shm_file(popup.sub_bufsize);
-  if (fd < 0)
+  ShmSlot *slot =
+      shm_acquire((uint32_t)popup.sub_buf_width, (uint32_t)popup.sub_buf_height,
+                  (uint32_t)popup.sub_stride);
+  if (!slot)
     return;
-  uint32_t *data = mmap(NULL, popup.sub_bufsize, PROT_READ | PROT_WRITE,
-                        MAP_SHARED, fd, 0);
-  if (data == MAP_FAILED) {
-    close(fd);
-    return;
-  }
-  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, popup.sub_bufsize);
-  struct wl_buffer *buf = wl_shm_pool_create_buffer(
-      pool, 0, popup.sub_buf_width, popup.sub_buf_height, popup.sub_stride,
-      WL_SHM_FORMAT_ARGB8888);
-  wl_buffer_add_listener(buf, &wl_buffer_listener, NULL);
-  wl_shm_pool_destroy(pool);
-  close(fd);
+  uint32_t *data = slot->data;
+  struct wl_buffer *buf = slot->buf;
 
   cairo_surface_t *cs = cairo_image_surface_create_for_data(
       (unsigned char *)data, CAIRO_FORMAT_ARGB32, popup.sub_buf_width,
@@ -4378,7 +4638,6 @@ static void draw_submenu(void) {
 
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
-  munmap(data, popup.sub_bufsize);
 
   wl_surface_attach(popup.sub_surface, buf, 0, 0);
   wl_surface_damage_buffer(popup.sub_surface, 0, 0, popup.sub_buf_width,
@@ -4605,6 +4864,13 @@ typedef struct {
   int text_x;        // text origin (centered when min-width widens the box)
   uint64_t since;    // hover start; 0 = idle
   bool shown;
+  // The layer surface is wider/taller than the tooltip and the box is drawn
+  // inside it, so moving between modules only swaps content (no layer-state
+  // change, hence no compositor re-arrange / wallpaper reconfigure).
+  uint32_t surf_w, surf_h; // layer surface size (logical)
+  int ml, top;             // box left offset inside the surface; surface top margin
+  int dx0, dx1, dh;        // previously drawn box (damage on the next swap)
+  bool cfg_pending;        // a resize commit is waiting for its configure
 } Tooltip;
 static Tooltip tip;
 
@@ -4847,27 +5113,18 @@ static void tooltip_font_end(void) {
 
 static void tooltip_draw(void) {
   int s = tip.scale;
-  uint32_t bw = tip.width * s, bh = tip.height * s, stride = bw * 4;
-  size_t size = (size_t)stride * bh;
-  int fd = allocate_shm_file(size);
-  if (fd < 0)
+  uint32_t bw = tip.surf_w * s, bh = tip.surf_h * s, stride = bw * 4;
+  ShmSlot *slot = shm_acquire(bw, bh, stride);
+  if (!slot)
     return;
-  uint32_t *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (data == MAP_FAILED) {
-    close(fd);
-    return;
-  }
-  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
-  struct wl_buffer *buf = wl_shm_pool_create_buffer(
-      pool, 0, bw, bh, stride, WL_SHM_FORMAT_ARGB8888);
-  wl_buffer_add_listener(buf, &wl_buffer_listener, NULL);
-  wl_shm_pool_destroy(pool);
-  close(fd);
+  uint32_t *data = slot->data;
+  struct wl_buffer *buf = slot->buf;
 
   cairo_surface_t *cs = cairo_image_surface_create_for_data(
       (unsigned char *)data, CAIRO_FORMAT_ARGB32, bw, bh, stride);
   cairo_t *cr = cairo_create(cs);
   cairo_scale(cr, s, s);
+  cairo_translate(cr, tip.ml, 0);
   Style st = tooltip_style();
   double bg_r = 0.125, bg_g = 0.106, bg_b = 0.078, bg_a = 1.0;
   double tbw[4], tbc[4][4]; // per-side border (default: 1px grey)
@@ -4914,20 +5171,32 @@ static void tooltip_draw(void) {
   tooltip_font_end();
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
-  munmap(data, size);
   wl_surface_set_buffer_scale(tip.surface, s);
   wl_surface_attach(tip.surface, buf, 0, 0);
-  wl_surface_damage_buffer(tip.surface, 0, 0, bw, bh);
+  {
+    int x0 = tip.dx1 ? (tip.dx0 < tip.ml ? tip.dx0 : tip.ml) : tip.ml;
+    int x1 = (int)tip.width + tip.ml;
+    if (tip.dx1 > x1)
+      x1 = tip.dx1;
+    int dh = tip.dh > (int)tip.height ? tip.dh : (int)tip.height;
+    wl_surface_damage_buffer(tip.surface, x0 * s, 0, (x1 - x0) * s, dh * s);
+    tip.dx0 = tip.ml;
+    tip.dx1 = tip.ml + (int)tip.width;
+    tip.dh = (int)tip.height;
+  }
   wl_surface_commit(tip.surface);
 }
 
 static void tooltip_configure(void *data, struct zwlr_layer_surface_v1 *surf,
                               uint32_t serial, uint32_t w, uint32_t h) {
   zwlr_layer_surface_v1_ack_configure(surf, serial);
-  if (!tip.shown) {
-    tip.shown = true;
-    tooltip_draw();
-  }
+  if (w)
+    tip.surf_w = w;
+  if (h)
+    tip.surf_h = h;
+  tip.cfg_pending = false;
+  tip.shown = true;
+  tooltip_draw();
 }
 
 static void tooltip_closed(void *data, struct zwlr_layer_surface_v1 *surf) {
@@ -4939,15 +5208,12 @@ static const struct zwlr_layer_surface_v1_listener tooltip_listener = {
     .closed = tooltip_closed,
 };
 
-static void tooltip_show(void) {
-  if (!tip.bar || !tip.bar->wl_output || popup.open || tip.surface)
-    return;
-  Bar *bar = tip.bar;
+static void tooltip_layout(Bar *bar) {
   tip.scale = bar->scale > 0 ? bar->scale : 1;
   // Measure (multi-line aware)
   cairo_surface_t *cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
   cairo_t *cr = cairo_create(cs);
-  PangoLayout *l = pango_cairo_create_layout(cr);
+  PangoLayout *l = tracked_layout(cr);
   tooltip_font_begin();
   PangoFontDescription *fd = build_menu_font();
   pango_layout_set_font_description(l, fd);
@@ -4997,6 +5263,20 @@ static void tooltip_show(void) {
     ml = bar->out_w - (int)tip.width;
   if (ml < 0)
     ml = 0;
+  tip.ml = ml;
+  tip.top = bar_h + TOOLTIP_GAP;
+}
+
+static void tooltip_show(void) {
+  if (!tip.bar || !tip.bar->wl_output || popup.open || tip.surface)
+    return;
+  Bar *bar = tip.bar;
+  tooltip_layout(bar);
+  tip.surf_w = (uint32_t)(bar->out_w > 0 ? bar->out_w : 0);
+  if (tip.surf_w < (uint32_t)tip.ml + tip.width)
+    tip.surf_w = (uint32_t)tip.ml + tip.width;
+  tip.surf_h = (tip.height + 63) / 64 * 64; // headroom for taller tooltips
+  tip.dx0 = tip.dx1 = tip.dh = 0;
   tip.surface = wl_compositor_create_surface(compositor);
   // Empty input region: the tooltip never captures the pointer.
   struct wl_region *empty = wl_compositor_create_region(compositor);
@@ -5010,13 +5290,37 @@ static void tooltip_show(void) {
   zwlr_layer_surface_v1_set_anchor(tip.layer_surface,
                                    ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
                                        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
-  zwlr_layer_surface_v1_set_margin(tip.layer_surface, bar_h + TOOLTIP_GAP, 0,
-                                   0, ml);
+  zwlr_layer_surface_v1_set_margin(tip.layer_surface, tip.top, 0, 0, 0);
   // -1: ignore the bar's exclusive zone, so the margin is measured from the
   // top of the screen and the tooltip sits flush under the bar.
   zwlr_layer_surface_v1_set_exclusive_zone(tip.layer_surface, -1);
-  zwlr_layer_surface_v1_set_size(tip.layer_surface, tip.width, tip.height);
+  zwlr_layer_surface_v1_set_size(tip.layer_surface, tip.surf_w, tip.surf_h);
   wl_surface_commit(tip.surface);
+}
+
+// Moving between modules while a tooltip is up: re-lay it out and redraw in
+// the same surface. Only a size/margin change (rare) touches layer state.
+static bool tooltip_swap(Bar *bar) {
+  if (!tip.surface || !tip.layer_surface || !tip.shown || tip.bar != bar ||
+      popup.open || !bar->wl_output)
+    return false;
+  tooltip_layout(bar);
+  uint32_t need_w = (uint32_t)(bar->out_w > 0 ? bar->out_w : 0);
+  if (need_w < (uint32_t)tip.ml + tip.width)
+    need_w = (uint32_t)tip.ml + tip.width;
+  bool resize = need_w != tip.surf_w || tip.height > tip.surf_h;
+  zwlr_layer_surface_v1_set_margin(tip.layer_surface, tip.top, 0, 0, 0);
+  if (resize) {
+    uint32_t nh = (tip.height + 63) / 64 * 64;
+    tip.surf_w = need_w;
+    tip.surf_h = nh > tip.surf_h ? nh : tip.surf_h;
+    zwlr_layer_surface_v1_set_size(tip.layer_surface, tip.surf_w, tip.surf_h);
+    tip.cfg_pending = true;
+    wl_surface_commit(tip.surface); // configure follows, then it redraws
+  }
+  if (!tip.cfg_pending)
+    tooltip_draw();
+  return true;
 }
 
 // Called on pointer motion over the bar: tracks the hovered module.
@@ -5061,8 +5365,31 @@ static void tooltip_motion(Bar *bar, double x) {
     return;
   }
   if (tip.bar == bar && !strcmp(tip.key, key)) {
-    snprintf(tip.text, sizeof(tip.text), "%s", text); // keep fresh
+    if (strcmp(tip.text, text) != 0) { // content changed: redraw in place
+      snprintf(tip.text, sizeof(tip.text), "%s", text);
+      tip.x = cx;
+      if (tip.surface && tip.shown)
+        tooltip_swap(bar);
+    }
     return;
+  }
+  if (tip.surface && tip.shown && tip.bar == bar) {
+    int old_x = tip.x;
+    char old_mod[sizeof(tip.module)], old_key[sizeof(tip.key)],
+        old_text[sizeof(tip.text)];
+    memcpy(old_mod, tip.module, sizeof(old_mod));
+    memcpy(old_key, tip.key, sizeof(old_key));
+    memcpy(old_text, tip.text, sizeof(old_text));
+    tip.x = cx;
+    snprintf(tip.module, sizeof(tip.module), "%s", mod);
+    snprintf(tip.key, sizeof(tip.key), "%s", key);
+    snprintf(tip.text, sizeof(tip.text), "%s", text);
+    if (tooltip_swap(bar))
+      return;
+    tip.x = old_x; // fall back to hide + delayed show
+    memcpy(tip.module, old_mod, sizeof(old_mod));
+    memcpy(tip.key, old_key, sizeof(old_key));
+    memcpy(tip.text, old_text, sizeof(old_text));
   }
   tooltip_hide();
   tip.bar = bar;
@@ -5504,10 +5831,26 @@ static const struct wl_touch_listener touch_listener = {
 };
 
 // ---------- System info (CPU / mem / backlight / volume / time) ----------
-static int cpu_prev_total, cpu_prev_idle;
+static unsigned long long cpu_prev_total, cpu_prev_idle;
+
+// Re-read a small procfs file through a persistent fd (no fopen/FILE malloc).
+static ssize_t proc_read(int *fd, const char *path, char *buf, size_t n) {
+  if (*fd < 0 && (*fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+    return -1;
+  ssize_t r = pread(*fd, buf, n - 1, 0);
+  if (r < 0) {
+    close(*fd);
+    *fd = -1;
+    return -1;
+  }
+  buf[r] = '\0';
+  return r;
+}
 static uint64_t last_cpu_ms;
 
 static void update_brightness() {
+  if (!(g_used & USE_BACKLIGHT))
+    return;
   Bar *bar;
   wl_list_for_each(bar, &bar_list, link) {
     if (!bar->profile || !bar->rt)
@@ -5778,6 +6121,8 @@ static void detect_active_iface(char *out, size_t outsz, int *kind) {
 
 // Network: active interface name + link state + optional speed (speed mode)
 static void update_network(void) {
+  if (!(g_used & USE_NET))
+    return;
   char ifname[64];
   int kind = NET_KIND_UNKNOWN;
   detect_active_iface(ifname, sizeof(ifname), &kind);
@@ -6550,6 +6895,8 @@ static void wpa_init(void) {
 }
 
 static void update_wireplumber() {
+  if (!(g_used & USE_VOLUME))
+    return;
   int pct = atomic_load(&wpa_pct);
   int muted = atomic_load(&wpa_muted);
   bool avail = atomic_load(&wpa_available);
@@ -6651,6 +6998,8 @@ static void adjust_brightness_scroll(Bar *bar, int direction) {
 // shown separately. Re-scanning every update also picks up batteries that are
 // hot-plugged or removed.
 static void update_battery(void) {
+  if (!(g_used & USE_BATTERY))
+    return;
   char devs[MANGOBAR_MAX_BATTERIES][32];
   int caps[MANGOBAR_MAX_BATTERIES];
   char status[MANGOBAR_MAX_BATTERIES][16];
@@ -6781,55 +7130,59 @@ static void update_battery(void) {
 // CPU load/usage. The percentage is a rate, so sampling windows shorter than
 // 500ms are skipped to avoid noisy spikes from scroll-triggered refreshes.
 static void update_cpu(void) {
+  if (!(g_used & USE_CPU))
+    return;
   uint64_t ms = now_ms();
   if (ms - last_cpu_ms < 500)
     return;
   last_cpu_ms = ms;
-  FILE *f = fopen("/proc/stat", "r");
-  if (f) {
+  static int stat_fd = -1, load_fd = -1;
+  char sbuf[256];
+  if (proc_read(&stat_fd, "/proc/stat", sbuf, sizeof(sbuf)) > 0) {
     char cpu[8];
-    int user, nice, system, idle;
-    if (fscanf(f, "%s %d %d %d %d", cpu, &user, &nice, &system, &idle) == 5) {
-      int total = user + nice + system + idle;
+    unsigned long long user, nice, system, idle;
+    if (sscanf(sbuf, "%7s %llu %llu %llu %llu", cpu, &user, &nice, &system,
+               &idle) == 5) {
+      unsigned long long total = user + nice + system + idle;
       int pct = 0;
-      if (cpu_prev_total) {
-        int total_d = total - cpu_prev_total;
-        int idle_d = idle - cpu_prev_idle;
-        if (total_d)
-          pct = 100 * (total_d - idle_d) / total_d;
+      if (cpu_prev_total && total > cpu_prev_total) {
+        unsigned long long total_d = total - cpu_prev_total;
+        unsigned long long idle_d = idle - cpu_prev_idle;
+        if (idle_d > total_d)
+          idle_d = total_d;
+        pct = (int)(100 * (total_d - idle_d) / total_d);
       }
       cpu_prev_total = total;
       cpu_prev_idle = idle;
       Bar *b;
       wl_list_for_each(b, &bar_list, link) b->cpu_pct = pct;
     }
-    fclose(f);
   }
-  FILE *lf = fopen("/proc/loadavg", "r");
-  if (lf) {
+  char lbuf[64];
+  if (proc_read(&load_fd, "/proc/loadavg", lbuf, sizeof(lbuf)) > 0) {
     double load1 = 0;
-    if (fscanf(lf, "%lf", &load1) == 1) {
+    if (sscanf(lbuf, "%lf", &load1) == 1) {
       // Round up to two decimals, matching loadavg's usual display.
       load1 = ceil(load1 * 100.0) / 100.0;
       Bar *b;
       wl_list_for_each(b, &bar_list, link) b->cpu_load = load1;
     }
-    fclose(lf);
   }
 }
 
 static void update_mem(void) {
-  FILE *f = fopen("/proc/meminfo", "r");
-  if (f) {
+  if (!(g_used & USE_MEM))
+    return;
+  static int mem_fd = -1;
+  char mbuf[2048];
+  if (proc_read(&mem_fd, "/proc/meminfo", mbuf, sizeof(mbuf)) > 0) {
     long total = 0, avail = 0;
-    char line[128];
-    while (fgets(line, sizeof(line), f)) {
-      if (strncmp(line, "MemTotal:", 9) == 0)
-        sscanf(line + 9, "%ld", &total);
-      else if (strncmp(line, "MemAvailable:", 13) == 0)
-        sscanf(line + 13, "%ld", &avail);
-    }
-    fclose(f);
+    const char *p = strstr(mbuf, "MemTotal:");
+    if (p)
+      sscanf(p + 9, "%ld", &total);
+    p = strstr(mbuf, "MemAvailable:");
+    if (p)
+      sscanf(p + 13, "%ld", &avail);
     int pct = total ? (int)(100 - (avail * 100 / total)) : 0;
     Bar *b;
     wl_list_for_each(b, &bar_list, link) b->mem_pct = pct;
@@ -6837,8 +7190,9 @@ static void update_mem(void) {
 }
 
 static void update_clock(void) {
-  time_t now = time(NULL);
-  struct tm *tm = localtime(&now);
+  if (!(g_used & USE_CLOCK))
+    return;
+  const struct tm *tm = cached_tm();
   char ts[16];
   strftime(ts, sizeof(ts), "%H:%M", tm);
   Bar *b;
@@ -6856,9 +7210,67 @@ static void update_system_info(void) {
   update_clock();
 }
 
+static uint64_t fnv_mix(uint64_t h, const void *p, size_t n) {
+  const uint8_t *b = p;
+  while (n--) {
+    h ^= *b++;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+// True if a strftime format shows seconds (needs a per-second redraw).
+static bool fmt_has_seconds(const char *f) {
+  for (; *f; f++) {
+    if (*f != '%')
+      continue;
+    f++;
+    while (*f && strchr("_-0^#EO123456789", *f))
+      f++;
+    if (!*f)
+      break;
+    if (strchr("SsTXcrN", *f))
+      return true;
+  }
+  return false;
+}
+
+// Hash of everything the interval polls feed into the bar's text. If it did
+// not change, the redraw would produce an identical frame.
+static uint64_t bar_poll_hash(const Bar *b, const MangoConfig *cfg) {
+  uint64_t h = 1469598103934665603ULL;
+#define HMIX(x) h = fnv_mix(h, &(x), sizeof(x))
+#define HSTR(x) h = fnv_mix(h, (x), strlen(x) + 1)
+  long rx = lround(b->net_rx_kbps * 100.0), tx = lround(b->net_tx_kbps * 100.0);
+  long ld = lround(b->cpu_load * 100.0);
+  HMIX(b->cpu_pct); HMIX(ld); HMIX(b->mem_pct);
+  HMIX(b->brightness_pct); HMIX(b->wireplumber_pct);
+  HMIX(b->wireplumber_muted); HMIX(b->wireplumber_available);
+  HMIX(b->wireplumber_bt); HMIX(b->wireplumber_kind);
+  for (int i = 0; i < MANGOBAR_MAX_BATTERIES; i++) {
+    HMIX(b->battery_pct[i]); HMIX(b->battery_present[i]);
+    HMIX(b->battery_on_ac[i]); HSTR(b->battery_status[i]);
+  }
+  HMIX(b->net_up); HMIX(b->net_kind); HMIX(b->net_dbm);
+  HMIX(b->net_signal_valid); HMIX(rx); HMIX(tx);
+  HSTR(b->net_ifname); HSTR(b->net_ssid); HSTR(b->net_ipaddr);
+  HSTR(b->time_str);
+  bool secs = fmt_has_seconds(cfg->clock_time_format) ||
+              fmt_has_seconds(cfg->clock_date_format);
+  for (int i = 0; i < cfg->alt_count && i < MANGOBAR_MAX_ALTS && !secs; i++)
+    secs = fmt_has_seconds(cfg->alts[i].fmt);
+  time_t t = wall_sec();
+  long unit = secs ? (long)t : (long)(t / 60); // minute-level otherwise
+  HMIX(unit);
+#undef HMIX
+#undef HSTR
+  return h;
+}
+
 // Effective polling interval (seconds) for a polled module: a positive
 // per-module override wins, otherwise the global "sys-interval" applies.
 // Always returns at least 1 so callers can compare directly against it.
+static time_t last_slow_sec, last_batt_sec, last_clock_sec;
 static int effective_interval(int override_sec) {
   int base = g_config_set.profiles[0].config.sys_interval;
   if (base <= 0)
@@ -6883,6 +7295,17 @@ static bool run_custom_module(MangoCustomModule *cm) {
   cm->output[n] = '\0';
   cm->last_run_ms = now_ms();
   return true;
+}
+
+// True if the config places a module id in [lo, hi] in any module list.
+static bool cfg_has_modules(const MangoConfig *cfg, int lo, int hi) {
+  const int *order[] = {cfg->left_order, cfg->center_order, cfg->right_order};
+  const int count[] = {cfg->left_count, cfg->center_count, cfg->right_count};
+  for (int g = 0; g < 3; g++)
+    for (int i = 0; i < count[g]; i++)
+      if (order[g][i] >= lo && order[g][i] <= hi)
+        return true;
+  return false;
 }
 
 // Whether any active bar currently uses this profile.
@@ -6912,7 +7335,8 @@ static bool update_custom_modules(void) {
     MangoConfig *cfg = &profile->config;
     for (int i = 0; i < cfg->custom_count; i++) {
       MangoCustomModule *cm = &cfg->customs[i];
-      if (!cm->enabled || !cm->exec[0])
+      if (!cm->enabled || !cm->exec[0] ||
+          !cfg_has_modules(cfg, M_CUSTOM + i, M_CUSTOM + i))
         continue;
       bool sig_dirty = custom_signal_dirty[pi][i];
       custom_signal_dirty[pi][i] = 0;
@@ -6984,9 +7408,232 @@ static void register_custom_signals(void) {
   }
 }
 
+// Recompute g_used and start backends the first time a bar needs them
+// (PipeWire thread, udev monitor, tray D-Bus host).
+static void sync_used_modules(void) {
+  unsigned used = 0;
+  Bar *b;
+  wl_list_for_each(b, &bar_list, link) {
+    if (!b->active || !b->profile)
+      continue;
+    const MangoConfig *c = &b->profile->config;
+#define USES(id, bit)                                                          \
+  if (cfg_has_modules(c, id, id))                                              \
+  used |= bit
+    USES(M_CPU, USE_CPU);
+    USES(M_MEM, USE_MEM);
+    USES(M_NETWORK, USE_NET);
+    USES(M_BRIGHTNESS, USE_BACKLIGHT);
+    USES(M_WIREPLUMBER, USE_VOLUME);
+    USES(M_CLOCK_TIME, USE_CLOCK);
+    USES(M_CLOCK_DATE, USE_CLOCK);
+    USES(M_TRAY, USE_TRAY);
+#undef USES
+    if (cfg_has_modules(c, M_BATTERY, M_BATTERY + MANGOBAR_MAX_BATTERIES - 1))
+      used |= USE_BATTERY;
+  }
+  if (used == g_used)
+    return;
+  if (used & ~g_used)
+    sys_refresh = true; // sample newly shown modules now
+  g_used = used;
+  if (used & (USE_NET | USE_BACKLIGHT))
+    udev_init();
+  if (used & USE_VOLUME)
+    wpa_init();
+  static bool tray_tried;
+  if ((used & USE_TRAY) && !tray_tried) {
+    tray_tried = true;
+    tray = tray_init(tray_set_dirty);
+  }
+}
+
+// Seconds between clock text changes on the visible bars: 1 or 60.
+static int clock_unit(void) {
+  Bar *b;
+  wl_list_for_each(b, &bar_list, link) {
+    if (!b->active || !b->profile)
+      continue;
+    const MangoConfig *c = &b->profile->config;
+    if (fmt_has_seconds(c->clock_time_format) ||
+        fmt_has_seconds(c->clock_date_format))
+      return 1;
+    for (int i = 0; i < c->alt_count && i < MANGOBAR_MAX_ALTS; i++)
+      if (fmt_has_seconds(c->alts[i].fmt))
+        return 1;
+  }
+  return 60;
+}
+
+static time_t last_cpu_sec, last_mem_sec, last_net_sec;
+static time_t last_tray_refresh;
+
+// ms from now until wall-clock second `due` (0 if already past).
+static int ms_until(time_t due) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  long long d = (long long)due * 1000 -
+                ((long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+  if (d < 0)
+    d = 0;
+  if (d > 60000)
+    d = 60000;
+  return (int)d + 2;
+}
+
+static void cap_ms(int *t, int v) {
+  if (v < *t)
+    *t = v;
+}
+
+// Give unused heap and library pages back to the kernel on a timer, so it does
+// not depend on a tooltip or menu having been opened. After the first pass the
+// size is only checked, and pages are dropped again only if it has grown.
+#define TRIM_FIRST_MS 5000   // let startup finish first
+#define TRIM_CHECK_MS 30000
+#define TRIM_GROW_KB 1536
+static uint64_t g_trim_at;  // next check, 0 = not scheduled yet
+static long g_trim_base_kb; // settled size after a pass, 0 = not measured yet
+static bool g_trimmed;      // the first pass has run
+
+static long rss_kb(void) {
+  FILE *f = fopen("/proc/self/statm", "r");
+  if (!f)
+    return 0;
+  long size = 0, rss = 0;
+  if (fscanf(f, "%ld %ld", &size, &rss) != 2)
+    rss = 0;
+  fclose(f);
+  return rss * (sysconf(_SC_PAGESIZE) / 1024);
+}
+
+static void release_memory(uint64_t now) {
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
+  drop_clean_file_pages();
+  g_trimmed = true;
+  g_trim_base_kb = 0; // measure once the hot pages have faulted back in
+  g_trim_at = now + TRIM_CHECK_MS;
+}
+
+static void trim_tick(uint64_t now) {
+  if (!g_trim_at)
+    g_trim_at = now + TRIM_FIRST_MS;
+  if (now < g_trim_at || tip.shown || popup.open)
+    return;
+  g_trim_at = now + TRIM_CHECK_MS;
+  if (!g_trimmed)
+    release_memory(now);
+  else if (!g_trim_base_kb)
+    g_trim_base_kb = rss_kb();
+  else if (rss_kb() > g_trim_base_kb + TRIM_GROW_KB)
+    release_memory(now);
+}
+
+// Release memory that is only needed while drawing. Returns true while more
+// housekeeping is still pending (so the loop wakes for it).
+static bool idle_trim(uint64_t now) {
+  bool pending = false;
+  for (int i = 0; i < SCRATCH_SLOTS; i++) {
+    if (!g_scratch[i].w)
+      continue;
+    if (now - g_scratch[i].last_use >= SCRATCH_IDLE_MS)
+      scratch_free(&g_scratch[i]);
+    else
+      pending = true;
+  }
+  Bar *b;
+  wl_list_for_each(b, &bar_list, link) {
+    for (int i = 1; i < MANGOBAR_BUF_POOL; i++) { // spare buffers
+      if (!b->buf[i] || b->buf_busy[i])
+        continue;
+      if (now - b->buf_used_ms[i] >= SHM_IDLE_MS)
+        bar_buf_free_one(b, i);
+      else
+        pending = true;
+    }
+  }
+  if (g_pango_live) {
+    if (tip.shown || popup.open || now - g_pango_ms < PANGO_IDLE_MS) {
+      pending = true;
+    } else {
+      g_pango_live = false;
+      pango_cairo_font_map_set_default(NULL); // drop the font map + caches
+      release_memory(now);
+    }
+  }
+  trim_tick(now);
+  if (!g_trimmed)
+    pending = true;
+  for (int i = 0; i < SHM_SLOTS; i++)
+    if (shm_slots[i].buf)
+      pending = true;
+  return pending;
+}
+
+// Longest the loop may sleep: the nearest deadline of anything that is in use.
+// Network: follows net_interval, else sys_interval.
+static int net_interval_sec(const MangoConfig *pc) {
+  return effective_interval(pc->net_interval);
+}
+
+static int poll_timeout_ms(const MangoConfig *pc, bool trim_pending) {
+  int t = 30000; // safety net (e.g. after suspend)
+  time_t sec = wall_sec();
+  // Backlight, volume and battery follow sys_interval (backlight/volume are
+  // also event driven).
+  if (g_used & (USE_BACKLIGHT | USE_VOLUME))
+    cap_ms(&t, ms_until(last_slow_sec + effective_interval(0)));
+  if (g_used & USE_BATTERY)
+    cap_ms(&t, ms_until(last_batt_sec + effective_interval(0)));
+  if (g_used & USE_CLOCK) {
+    if (clock_unit() == 1)
+      cap_ms(&t, ms_until(last_clock_sec + effective_interval(0)));
+    else
+      cap_ms(&t, ms_until((sec / 60 + 1) * 60));
+  }
+  if (g_used & USE_CPU)
+    cap_ms(&t, ms_until(last_cpu_sec + effective_interval(pc->cpu_interval)));
+  if (g_used & USE_MEM)
+    cap_ms(&t, ms_until(last_mem_sec + effective_interval(pc->mem_interval)));
+  if (g_used & USE_NET)
+    cap_ms(&t, ms_until(last_net_sec + net_interval_sec(pc)));
+  if (tray)
+    cap_ms(&t, ms_until(last_tray_refresh + 60));
+  if (ipc_fd < 0)
+    cap_ms(&t, 2000);
+  if (trim_pending)
+    cap_ms(&t, 1000);
+  if (tip.surface && tip.shown)
+    cap_ms(&t, 1000);
+  uint64_t now = now_ms();
+  for (size_t pi = 0; pi < g_config_set.count; pi++) {
+    MangoConfigProfile *profile = &g_config_set.profiles[pi];
+    if (!profile_has_active_bar(profile))
+      continue;
+    MangoConfig *cfg = &profile->config;
+    for (int i = 0; i < cfg->custom_count; i++) {
+      MangoCustomModule *cm = &cfg->customs[i];
+      if (!cm->enabled || !cm->exec[0] ||
+          !cfg_has_modules(cfg, M_CUSTOM + i, M_CUSTOM + i))
+        continue;
+      if (!cm->last_run_ms)
+        cap_ms(&t, 100);
+      else if (cm->interval > 0) {
+        uint64_t due = cm->last_run_ms + (uint64_t)cm->interval * 1000u;
+        cap_ms(&t, due > now ? (int)(due - now < 60000 ? due - now : 60000) : 0);
+      }
+    }
+  }
+  return t;
+}
+
 static void event_loop() {
   int wl_fd = wl_display_get_fd(display);
+  bool trim_pending = false;
   while (running) {
+    sync_used_modules();
     int tray_fd = tray ? tray_get_fd(tray) : -1;
     struct pollfd fds[7];
     int nfds = 0, ipc_idx = -1, tray_idx = -1, wpa_idx = -1, udev_idx = -1;
@@ -7020,11 +7667,26 @@ static void event_loop() {
       fds[nfds++] = (struct pollfd){.fd = g_reload_fd, .events = POLLIN};
     }
     // Short timeout while refreshing or the menu is open.
-    int timeout = 1000;
+    int timeout =
+        poll_timeout_ms(&g_config_set.profiles[0].config, trim_pending);
     if (sys_refresh)
       timeout = 100;
-    else if (popup.open || tooltip_pending() || g_reload_at)
-      timeout = 50;
+    else {
+      uint64_t tn = now_ms();
+      if (popup.open || popup.pending_id[0])
+        timeout = 50;
+      if (tooltip_pending()) {
+        uint64_t due = tip.since + TOOLTIP_DELAY_MS;
+        int w = due > tn ? (int)(due - tn) + 1 : 0;
+        if (w < timeout)
+          timeout = w;
+      }
+      if (g_reload_at) {
+        int w = g_reload_at > tn ? (int)(g_reload_at - tn) + 1 : 0;
+        if (w < timeout)
+          timeout = w;
+      }
+    }
     {
       Bar *wb;
       wl_list_for_each(wb, &bar_list, link) if (wb->commit_pending) {
@@ -7034,8 +7696,11 @@ static void event_loop() {
       }
       // ~60 fps while a transition or animation is running.
       wl_list_for_each(wb, &bar_list, link) if (wb->anim.running) {
-        if (timeout > 16)
-          timeout = 16;
+        // sleep only for what is left of this 16ms frame slot
+        uint64_t el = now_ms() - wb->anim_drawn_ms;
+        int w = el >= 16 ? 0 : (int)(16 - el);
+        if (timeout > w)
+          timeout = w;
         break;
       }
     }
@@ -7140,10 +7805,7 @@ static void event_loop() {
       Bar *b;
       wl_list_for_each(b, &bar_list, link) b->redraw = true;
     }
-    static time_t last_sec;
-    static time_t last_cpu_sec, last_mem_sec, last_net_sec;
-    static time_t last_tray_refresh;
-    time_t sec = time(NULL);
+    time_t sec = wall_sec();
     // Auto-reconnect the watch connection if it drops
     static time_t last_reconnect;
     if (ipc_fd < 0 && sec - last_reconnect >= 2) {
@@ -7158,13 +7820,28 @@ static void event_loop() {
       bool sys_changed = false;
       // Event-driven fallbacks (backlight, volume), the clock and battery keep
       // refreshing on the global sys-interval.
-      if (sec - last_sec >= effective_interval(0)) {
-        last_sec = sec;
+      if ((g_used & (USE_BACKLIGHT | USE_VOLUME)) &&
+          sec - last_slow_sec >= effective_interval(0)) {
+        last_slow_sec = sec;
         update_brightness();
         update_wireplumber();
-        update_battery();
-        update_clock();
         sys_changed = true;
+      }
+      if ((g_used & USE_BATTERY) &&
+          sec - last_batt_sec >= effective_interval(0)) {
+        last_batt_sec = sec;
+        update_battery();
+        sys_changed = true;
+      }
+      if (g_used & USE_CLOCK) {
+        bool due = clock_unit() == 1
+                       ? sec - last_clock_sec >= effective_interval(0)
+                       : sec / 60 != last_clock_sec / 60;
+        if (due) {
+          last_clock_sec = sec;
+          update_clock();
+          sys_changed = true;
+        }
       }
       // Polled modules honor their own interval when configured.
       if (sec - last_cpu_sec >= effective_interval(poll_cfg->cpu_interval)) {
@@ -7177,24 +7854,44 @@ static void event_loop() {
         update_mem();
         sys_changed = true;
       }
-      if (sec - last_net_sec >= effective_interval(poll_cfg->net_interval)) {
+      if ((g_used & USE_NET) &&
+          sec - last_net_sec >= net_interval_sec(poll_cfg)) {
         last_net_sec = sec;
         update_network();
         sys_changed = true;
       }
       if (sys_changed) {
         Bar *b;
-        wl_list_for_each(b, &bar_list, link) b->redraw = true;
+        wl_list_for_each(b, &bar_list, link) {
+          uint64_t h = bar_poll_hash(b, b->profile ? &b->profile->config
+                                                   : poll_cfg);
+          if (h != b->poll_hash) {
+            b->poll_hash = h;
+            b->redraw = true;
+          }
+        }
       }
     }
     // Periodically refresh the tray to rediscover items
-    if (tray && sec - last_tray_refresh >= 10) {
+    if (tray && sec - last_tray_refresh >= 60) {
       last_tray_refresh = sec;
       tray_refresh(tray);
     }
     // Auto-open submenus on hover
     menu_hover_tick();
     tooltip_tick();
+    {
+      // Keep an open tooltip live (clock seconds, cpu, network speed...)
+      static uint64_t last_tip_ms;
+      uint64_t tn = now_ms();
+      if (tip.surface && tip.shown && pointer_bar && pointer_bar == tip.bar &&
+          !popup.open && tn - last_tip_ms >= 1000) {
+        last_tip_ms = tn;
+        tooltip_motion(pointer_bar, pointer_x);
+      }
+    }
+    shm_cache_trim(now_ms());
+    trim_pending = idle_trim(now_ms());
     // Retry opening the tray menu when its property wasn't ready
     if (popup.pending_id[0] && now_ms() - popup.pending_ms >= 300) {
       MangobarTrayItem *pi = find_tray_item(popup.pending_id);
@@ -7869,6 +8566,13 @@ static void reload_init(const char *css_file) {
 }
 
 int main(int argc, char **argv) {
+#ifdef __GLIBC__
+  // One arena (the PipeWire thread would otherwise get its own), and hand big
+  // blocks straight back to the OS.
+  mallopt(M_ARENA_MAX, 1);
+  mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+  mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
   // Honor the user's locale for strftime (e.g. Chinese month/day names).
   setlocale(LC_TIME, "");
 
@@ -8005,8 +8709,6 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  tray = tray_init(tray_set_dirty);
-
   ipc_connect();
   if (ipc_fd >= 0) {
     wl_display_roundtrip(display);
@@ -8014,8 +8716,6 @@ int main(int argc, char **argv) {
   }
   update_system_info();
   update_custom_modules();
-  wpa_init();
-  udev_init();
   register_custom_signals();
   reload_init(css_file);
   signal(SIGTERM, exit);

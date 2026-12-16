@@ -1808,14 +1808,35 @@ Style style_resolve_classes(const StyleSheet *ss, const char *module,
                             const char *const *classes, int count,
                             bool hover) {
   Style s = {0};
-  // More class conditions win, then file order
-  for (int spec = 1; spec <= 4; spec++)
-    for (int i = 0; i < ss->rule_count; i++) {
-      const StyleRule *r = &ss->rules[i];
-      if (!r->parent[0] && strcmp(r->module, module) == 0 &&
-          match_classes(r->state, classes, count, hover) == spec)
-        apply_rule(&s, r);
+  // More class conditions win, then file order. Match each rule once.
+  int idx[128];
+  unsigned char sp[128];
+  int n = 0;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (r->parent[0] || strcmp(r->module, module) != 0)
+      continue;
+    int m = match_classes(r->state, classes, count, hover);
+    if (m < 1 || m > 4)
+      continue;
+    if (n == 128) { // pathological sheet: slow exact path
+      Style t = {0};
+      for (int spec = 1; spec <= 4; spec++)
+        for (int j = 0; j < ss->rule_count; j++) {
+          const StyleRule *q = &ss->rules[j];
+          if (!q->parent[0] && strcmp(q->module, module) == 0 &&
+              match_classes(q->state, classes, count, hover) == spec)
+            apply_rule(&t, q);
+        }
+      return t;
     }
+    idx[n] = i;
+    sp[n++] = (unsigned char)m;
+  }
+  for (int spec = 1; spec <= 4; spec++)
+    for (int k = 0; k < n; k++)
+      if (sp[k] == spec)
+        apply_rule(&s, &ss->rules[idx[k]]);
   return s;
 }
 

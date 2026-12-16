@@ -738,6 +738,8 @@ static int read_pixmap(sd_bus_message *msg, MangobarTrayItem *sni,
     }
     sd_bus_message_exit_container(msg);
     if (height > 0 && width == height && (size_t)width * height <= size / 4) {
+      if (n > 0 && height <= pixmaps[0]->size)
+        continue; // only the largest pixmap is ever used; skip the copy
       TrayPixmap *pm = malloc(sizeof(TrayPixmap) +
                               sizeof(uint32_t) * (size_t)width * height);
       if (!pm)
@@ -746,7 +748,12 @@ static int read_pixmap(sd_bus_message *msg, MangobarTrayItem *sni,
       const uint32_t *src = pixels;
       for (int i = 0; i < width * height; i++)
         pm->pixels[i] = ntohl(src[i]);
-      pixmaps = realloc(pixmaps, sizeof(*pixmaps) * (n + 1));
+      if (n > 0) { // larger than the one kept: replace it
+        free(pixmaps[0]);
+        pixmaps[0] = pm;
+        continue;
+      }
+      pixmaps = realloc(pixmaps, sizeof(*pixmaps));
       if (!pixmaps)
         break;
       pixmaps[n++] = pm;

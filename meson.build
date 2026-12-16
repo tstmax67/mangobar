@@ -1,6 +1,6 @@
 project('mangobar', 'c',
   version : '0.2.3',
-  default_options: ['warning_level=3', 'buildtype=release']
+  default_options: ['warning_level=3', 'buildtype=release', 'b_lto=true', 'b_ndebug=true', 'strip=true']
 )
 
 cc = meson.get_compiler('c')
