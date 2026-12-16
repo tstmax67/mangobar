@@ -43,6 +43,8 @@ typedef struct {
 typedef struct {
     uint32_t color; // ARGB foreground
     uint32_t background; // ARGB background
+    uint32_t gradient_start; // the gradient is a layer over `background`
+    bool image_set;          // gradient layer set (or cleared)
     uint32_t gradient_end; // ARGB end color for linear-gradient backgrounds
     int gradient_dir; // 0=to bottom (default) 1=to top 2=to left 3=to right
     bool bg_gradient; // background is a linear gradient (start = background)
@@ -181,6 +183,12 @@ void style_mask(Style *dst, const Style *by);
 // `classes`. `hover` selects the ":hover" rules instead of the normal ones.
 Style style_resolve_classes(const StyleSheet *ss, const char *module,
                             const char *const *classes, int count, bool hover);
+
+// Composite color `top` over `bottom` (both 0xRRGGBBAA).
+uint32_t style_over(uint32_t top, uint32_t bottom);
+
+// Fall back to the gradient's first color when no background color is set.
+void style_solid_bg(Style *s);
 
 // Build an fcft font string from CSS font settings.
 // Returns fallback when no font is set. Static buffer.

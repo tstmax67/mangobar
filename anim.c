@@ -95,7 +95,8 @@ static const Keyframes *find_keyframes(const StyleSheet *ss, const char *name) {
 }
 
 // Read property p of one keyframe into v; false if the frame doesn't set it.
-static bool frame_value(const Style *s, int p, int height, double *v) {
+static bool frame_value(const Style *s, const ModuleStyle *target, int p,
+                        int height, double *v) {
   switch (p) {
   case P_FG:
     if (!s->color_set)
@@ -103,10 +104,16 @@ static bool frame_value(const Style *s, int p, int height, double *v) {
     put_rgba(v, s->color);
     return true;
   case P_BG:
-    if (!s->background_set)
+    if (!s->background_set && !s->image_set)
       return false;
-    put_rgba(v, s->background);
-    put_rgba(v + 4, s->bg_gradient ? s->gradient_end : s->background);
+    { // layers the frame doesn't set come from the element's own style
+      uint32_t base = s->background_set ? s->background : target->base_bg;
+      bool img = s->image_set ? s->bg_gradient : target->has_img;
+      uint32_t c1 = s->image_set ? s->gradient_start : target->img_start;
+      uint32_t c2 = s->image_set ? s->gradient_end : target->img_end;
+      put_rgba(v, img ? style_over(c1, base) : base);
+      put_rgba(v + 4, img ? style_over(c2, base) : base);
+    }
     return true;
   case P_RADIUS:
     v[0] = radius_px(s->radius, height);
@@ -132,7 +139,7 @@ static bool frame_value(const Style *s, int p, int height, double *v) {
 }
 
 // Overlay the keyframe values at iteration progress t (0..1) onto v.
-static void sample(const Keyframes *kf, const Easing *e, double t, int height,
+static void sample(const Keyframes *kf, const ModuleStyle *target, const Easing *e, double t, int height,
                    double *v, int *gradient_dir) {
   for (int p = 0; p < P_MINW + 1; p++) {
     int off = prop_range[p].off, len = prop_range[p].len;
@@ -144,7 +151,7 @@ static void sample(const Keyframes *kf, const Easing *e, double t, int height,
     bool b_found = false;
     for (int i = 0; i < kf->count; i++) { // sorted by offset
       const KeyFrame *f = &kf->frames[i];
-      if (!frame_value(&f->style, p, height, tmp))
+      if (!frame_value(&f->style, target, p, height, tmp))
         continue;
       have = true;
       if (f->offset <= t) {
@@ -263,7 +270,7 @@ void anim_apply(AnimState *as, const StyleSheet *ss, const char *ident,
         double t = n - (double)iter;
         bool rev = a->direction == 1 || (a->direction == 2 && (iter & 1)) ||
                    (a->direction == 3 && !(iter & 1));
-        sample(kf, &a->easing, rev ? 1 - t : t, height, v, &dir);
+        sample(kf, target, &a->easing, rev ? 1 - t : t, height, v, &dir);
       }
     }
   }

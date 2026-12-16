@@ -940,21 +940,58 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
       parse_hex_color(color_buf, &c)) {
     st->color = c;
     st->color_set = true;
+  } else if (strncmp(prop, "animation-", 10) == 0) {
+    AnimationSpec *an = &st->animation;
+    if (!st->animation_set) {
+      memset(an, 0, sizeof(*an));
+      an->iterations = 1;
+      an->easing = (Easing){.25, .1, .25, 1, 0, false};
+      st->animation_set = true;
+    }
+    const char *k = prop + 10;
+    int ms;
+    if (strcmp(k, "name") == 0)
+      snprintf(an->name, sizeof(an->name), "%s",
+               strcmp(val, "none") ? val : "");
+    else if (strcmp(k, "duration") == 0 && parse_time(val, &ms))
+      an->duration_ms = ms > 0 ? ms : 0;
+    else if (strcmp(k, "delay") == 0 && parse_time(val, &ms))
+      an->delay_ms = ms;
+    else if (strcmp(k, "timing-function") == 0)
+      parse_easing(val, &an->easing);
+    else if (strcmp(k, "iteration-count") == 0)
+      an->iterations = strcmp(val, "infinite") ? atoi(val) : -1;
+    else if (strcmp(k, "direction") == 0)
+      an->direction = strcmp(val, "reverse") == 0             ? 1
+                      : strcmp(val, "alternate") == 0         ? 2
+                      : strcmp(val, "alternate-reverse") == 0 ? 3
+                                                              : 0;
   } else if (strcmp(prop, "background") == 0 ||
-             strcmp(prop, "background-color") == 0) {
+             strcmp(prop, "background-color") == 0 ||
+             strcmp(prop, "background-image") == 0) {
+    // A gradient is a layer over the background color. A plain `background`
+    // resets both; background-color / background-image set only their own.
+    bool shorthand = strcmp(prop, "background") == 0;
+    bool image_only = strcmp(prop, "background-image") == 0;
     uint32_t c1, c2;
     int dir;
-    if (parse_linear_gradient(ss, val, &c1, &c2, &dir)) {
-      st->background = c1;
+    if (strcmp(prop, "background-color") != 0 &&
+        parse_linear_gradient(ss, val, &c1, &c2, &dir)) {
+      st->gradient_start = c1;
       st->gradient_end = c2;
       st->gradient_dir = dir;
       st->bg_gradient = true;
-      st->background_set = true;
+      st->image_set = true;
     } else if (resolve_color_value(ss, val, color_buf, sizeof(color_buf)) &&
                parse_hex_color(color_buf, &c)) {
-      st->background = c;
-      st->bg_gradient = false;
-      st->background_set = true;
+      if (!image_only) {
+        st->background = c;
+        st->background_set = true;
+      }
+      if (shorthand || (image_only && !(c & 0xff))) { // "none"
+        st->bg_gradient = false;
+        st->image_set = true;
+      }
     }
   } else if (strcmp(prop, "border-radius") == 0) {
     st->radius = parse_int(val);
@@ -1460,14 +1497,17 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       if (!r->parent[0] && strcmp(r->module, "menu") == 0 &&
           r->state[0] == '\0') {
         apply_rule(&ss->menu, r);
+        style_solid_bg(&ss->menu);
         if (r->style.radius_set)
           ss->menu_radius = r->style.radius;
       } else if (strcmp(r->module, "menuitem") == 0 &&
                  r->state[0] == '\0') {
         apply_rule(&ss->menuitem, r);
+        style_solid_bg(&ss->menuitem);
       } else if (strcmp(r->module, "menuitem") == 0 &&
                  strcmp(r->state, "hover") == 0) {
         apply_rule(&ss->menuitem_hover, r);
+        style_solid_bg(&ss->menuitem_hover);
       }
       tok = strtok(NULL, ",");
     }
@@ -1545,15 +1585,38 @@ int style_sheet_load(StyleSheet *ss, const char *path) {
   return style_load_recursive(ss, path, stack, 0);
 }
 
+uint32_t style_over(uint32_t top, uint32_t bottom) {
+  double ta = (top & 0xff) / 255.0, ba = (bottom & 0xff) / 255.0 * (1 - ta);
+  double a = ta + ba;
+  if (a <= 0)
+    return 0;
+  uint32_t out = (uint32_t)(a * 255 + 0.5);
+  for (int sh = 8; sh < 32; sh += 8)
+    out |= (uint32_t)((((top >> sh) & 0xff) * ta +
+                       ((bottom >> sh) & 0xff) * ba) / a + 0.5) << sh;
+  return out;
+}
+
+// Menus and tooltips draw one color: use the gradient's first one if needed
+void style_solid_bg(Style *s) {
+  if (s->bg_gradient && !s->background_set) {
+    s->background = s->gradient_start;
+    s->background_set = true;
+  }
+}
+
 static void apply_rule(Style *dst, const StyleRule *r) {
   const Style *s = &r->style;
   if (s->color_set)
     dst->color = s->color;
-  if (s->background_set) {
+  if (s->background_set)
     dst->background = s->background;
+  if (s->image_set) {
+    dst->gradient_start = s->gradient_start;
     dst->gradient_end = s->gradient_end;
     dst->gradient_dir = s->gradient_dir;
     dst->bg_gradient = s->bg_gradient;
+    dst->image_set = true;
   }
   if (s->border_color_set)
     dst->border_color = s->border_color;
@@ -1620,6 +1683,8 @@ Style style_overlay(const Style *base, const Style *over) {
 void style_mask(Style *dst, const Style *by) {
   if (by->color_set)
     dst->color_set = false;
+  if (by->image_set)
+    dst->image_set = false;
   if (by->background_set)
     dst->background_set = false;
   if (by->border_color_set)

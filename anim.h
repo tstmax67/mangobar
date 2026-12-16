@@ -13,6 +13,9 @@ typedef struct {
   pixman_color_t fg, bg;
   pixman_color_t gradient_end;
   bool bg_gradient;
+  // CSS layers that bg / gradient_end are composed from (0xRRGGBBAA)
+  uint32_t base_bg, img_start, img_end;
+  bool has_img;
   int gradient_dir; // 0=to bottom 1=to top 2=to left 3=to right
   int pad_l, pad_r;
   int margin_l, margin_r;

@@ -4863,6 +4863,7 @@ static void tooltip_draw(void) {
   double bg_r = 0.125, bg_g = 0.106, bg_b = 0.078, bg_a = 1.0;
   double tbw[4], tbc[4][4]; // per-side border (default: 1px grey)
   double fg_r = 0.78, fg_g = 0.54, fg_b = 0.58;
+  style_solid_bg(&st);
   if (st.background_set) {
     argb_to_rgb(st.background, &bg_r, &bg_g, &bg_b);
     bg_a = (st.background & 0xff) / 255.0;
@@ -7219,11 +7220,29 @@ static void event_loop() {
 static void apply_css_resolved(ModuleStyle *ms, Style s) {
   if (s.color_set)
     hex_to_pixman(s.color, &ms->fg);
-  if (s.background_set) {
-    hex_to_pixman(s.background, &ms->bg);
-    ms->bg_gradient = s.bg_gradient;
-    ms->gradient_dir = s.gradient_dir;
-    hex_to_pixman(s.gradient_end, &ms->gradient_end);
+  if (s.background_set || s.image_set) {
+    if (!ms->has_img) { // bg is the plain color (may be a built-in default)
+      double r, g, bl, al;
+      pixman_color_to_doubles(&ms->bg, &r, &g, &bl, &al);
+      ms->base_bg = (uint32_t)(r * 255 + .5) << 24 |
+                    (uint32_t)(g * 255 + .5) << 16 |
+                    (uint32_t)(bl * 255 + .5) << 8 | (uint32_t)(al * 255 + .5);
+    }
+    if (s.background_set)
+      ms->base_bg = s.background;
+    if (s.image_set) {
+      ms->has_img = s.bg_gradient;
+      ms->img_start = s.gradient_start;
+      ms->img_end = s.gradient_end;
+      ms->gradient_dir = s.gradient_dir;
+    }
+    ms->bg_gradient = ms->has_img;
+    hex_to_pixman(ms->has_img ? style_over(ms->img_start, ms->base_bg)
+                              : ms->base_bg,
+                  &ms->bg);
+    hex_to_pixman(ms->has_img ? style_over(ms->img_end, ms->base_bg)
+                              : ms->base_bg,
+                  &ms->gradient_end);
   }
   if (s.padding_left_set)
     ms->pad_l = s.padding_left;
