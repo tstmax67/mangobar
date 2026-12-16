@@ -508,11 +508,31 @@ static int parse_color_token(const StyleSheet *ss, const char *tok,
   return 0;
 }
 
+// Position ("30%") of the color stop starting at `s`, or `def` if it has none.
+static double stop_position(const char *s, double def) {
+  int depth = 0;
+  for (const char *p = s; *p && (depth || *p != ','); p++) {
+    if (*p == '(')
+      depth++;
+    else if (*p == ')')
+      depth--;
+    else if (*p == '%' && !depth) {
+      const char *q = p;
+      while (q > s && (isdigit((unsigned char)q[-1]) || q[-1] == '.'))
+        q--;
+      double v = atof(q) / 100.0;
+      return v > 1 ? 1 : v;
+    }
+  }
+  return def;
+}
+
 // Parse "linear-gradient(to top, c1, c2)" (or to bottom/left/right; plain
 // two-color gradients; stops may use @vars and mix()). Fills start/end ARGB
 // and direction. Returns 1 on success.
 static int parse_linear_gradient(const StyleSheet *ss, const char *val,
-                                 uint32_t *c1, uint32_t *c2, int *dir) {
+                                 uint32_t *c1, uint32_t *c2, int *dir,
+                                 float *in1, float *in2) {
   const char *p = val;
   while (*p && isspace((unsigned char)*p))
     p++;
@@ -590,6 +610,9 @@ static int parse_linear_gradient(const StyleSheet *ss, const char *val,
   }
   if (si < 2)
     return 0;
+  double p1 = stop_position(stops[0], 0), p2 = stop_position(stops[1], 1);
+  *in1 = (float)p1;
+  *in2 = (float)(1 - (p2 < p1 ? p1 : p2)); // CSS: stops never go backwards
   return parse_color_token(ss, stops[0], c1, 0) &&
          parse_color_token(ss, stops[1], c2, 0);
 }
@@ -995,8 +1018,11 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
     bool image_only = strcmp(prop, "background-image") == 0;
     uint32_t c1, c2;
     int dir;
+    float in1, in2;
     if (strcmp(prop, "background-color") != 0 &&
-        parse_linear_gradient(ss, val, &c1, &c2, &dir)) {
+        parse_linear_gradient(ss, val, &c1, &c2, &dir, &in1, &in2)) {
+      st->grad_in1 = in1;
+      st->grad_in2 = in2;
       st->gradient_start = c1;
       st->gradient_end = c2;
       st->gradient_dir = dir;
@@ -1635,6 +1661,8 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->gradient_start = s->gradient_start;
     dst->gradient_end = s->gradient_end;
     dst->gradient_dir = s->gradient_dir;
+    dst->grad_in1 = s->grad_in1;
+    dst->grad_in2 = s->grad_in2;
     dst->bg_gradient = s->bg_gradient;
     dst->image_set = true;
   }

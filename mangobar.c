@@ -1405,8 +1405,10 @@ static void paint_module(Bar *bar, const char *module, int tag,
         pixman_color_to_doubles(&st->bg, &r0, &g0, &b0, &a0);
         pixman_color_to_doubles(&st->gradient_end, &r1, &g1, &b1, &a1);
         pat = cairo_pattern_create_linear(x1d, y1d, x2d, y2d);
-        cairo_pattern_add_color_stop_rgba(pat, 0.0, r0, g0, b0, a0);
-        cairo_pattern_add_color_stop_rgba(pat, 1.0, r1, g1, b1, a1);
+        cairo_pattern_add_color_stop_rgba(pat, st->grad_in1, r0, g0, b0, a0);
+        // Never before the first stop: float rounding would swap the colors
+        cairo_pattern_add_color_stop_rgba(
+            pat, fmax(st->grad_in1, 1.0 - st->grad_in2), r1, g1, b1, a1);
         cairo_set_source(bar_bg_cr, pat);
       } else {
         double r, g, b, a;
@@ -2180,8 +2182,10 @@ static void paint_tray_entry(Bar *bar, const ModuleEntry *e, const EntryGeom *g,
       pixman_color_to_doubles(&g_rt->st_tray.bg, &r0, &g0, &b0, &a0);
       pixman_color_to_doubles(&g_rt->st_tray.gradient_end, &r1, &g1, &b1, &a1);
       pat = cairo_pattern_create_linear(x1d, y1d, x2d, y2d);
-      cairo_pattern_add_color_stop_rgba(pat, 0.0, r0, g0, b0, a0);
-      cairo_pattern_add_color_stop_rgba(pat, 1.0, r1, g1, b1, a1);
+      cairo_pattern_add_color_stop_rgba(pat, g_rt->st_tray.grad_in1, r0, g0, b0, a0);
+      // Never before the first stop: float rounding would swap the colors
+      cairo_pattern_add_color_stop_rgba(
+          pat, fmax(g_rt->st_tray.grad_in1, 1.0 - g_rt->st_tray.grad_in2), r1, g1, b1, a1);
       cairo_set_source(bar_bg_cr, pat);
     } else {
       double tr, tg, tb, ta;
@@ -2227,6 +2231,8 @@ static uint64_t style_sig(const ModuleStyle *st) {
   h = hash_mix(h, (uint64_t)(st->bg_gradient ? 1u : 0u) |
                       ((uint64_t)(st->gradient_dir & 3) << 1) |
                       ((uint64_t)(st->center ? 1u : 0u) << 3));
+  h = hash_mix(h, ((uint64_t)(st->grad_in1 * 10000) << 32) |
+                      (uint64_t)(st->grad_in2 * 10000));
   h = hash_mix(h, ((uint64_t)(uint32_t)st->pad_l << 48) |
                       ((uint64_t)(uint32_t)st->pad_r << 32) |
                       ((uint64_t)(uint32_t)st->margin_l << 16) |
@@ -7238,6 +7244,8 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
       ms->img_start = s.gradient_start;
       ms->img_end = s.gradient_end;
       ms->gradient_dir = s.gradient_dir;
+      ms->grad_in1 = s.grad_in1;
+      ms->grad_in2 = s.grad_in2;
     }
     ms->bg_gradient = ms->has_img;
     hex_to_pixman(ms->has_img ? style_over(ms->img_start, ms->base_bg)

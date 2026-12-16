@@ -46,6 +46,7 @@ typedef struct {
     uint32_t gradient_start; // the gradient is a layer over `background`
     bool image_set;          // gradient layer set (or cleared)
     uint32_t gradient_end; // ARGB end color for linear-gradient backgrounds
+    float grad_in1, grad_in2; // stop insets (0..1) from the start / end
     int gradient_dir; // 0=to bottom (default) 1=to top 2=to left 3=to right
     bool bg_gradient; // background is a linear gradient (start = background)
     uint32_t border_color; // ARGB border (menu)

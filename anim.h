@@ -16,6 +16,7 @@ typedef struct {
   // CSS layers that bg / gradient_end are composed from (0xRRGGBBAA)
   uint32_t base_bg, img_start, img_end;
   bool has_img;
+  float grad_in1, grad_in2; // stop insets (0..1) from the start / end
   int gradient_dir; // 0=to bottom 1=to top 2=to left 3=to right
   int pad_l, pad_r;
   int margin_l, margin_r;
