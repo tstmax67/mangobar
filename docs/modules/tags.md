@@ -36,9 +36,17 @@ Shows the mangowm tag buttons (workspaces). Place `workspaces` in a
 
 ## Styling
 
+`#workspaces` styles the whole tag group as one box (background, border,
+radius, margin, padding, `width`, `min-width`). `#tags` (and its states) styles each
+button. The group is not drawn in overview mode, and clicks/scrolls on the
+group's own padding are not routed to tags.
+
+```css
+#workspaces { background: #282828; border-radius: 10px; }
+```
+
 ```css
 #tags {
-    padding: 0px 13px;
     background: linear-gradient(to top, #504945, mix(#504945, #fbf1c7, 0.3));
     color: #ebdbb2;
 }

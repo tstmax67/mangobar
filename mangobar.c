@@ -365,6 +365,8 @@ typedef struct {
   ModuleStyle st_keymode, st_keyboardlayout;
   ModuleStyle st_custom[MANGOBAR_MAX_CUSTOM];
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
+  ModuleStyle st_workspaces; // whole tag group (#workspaces)
+  bool ws_group;             // #workspaces has rules: draw the group box
   int bar_top;
   uint32_t bar_h;
   uint32_t bar_left, bar_right;
@@ -1814,6 +1816,8 @@ typedef struct {
   int tag;
   bool is_tray;
   uint32_t width;
+  uint8_t grp;     // 1 = tag group begin, 2 = tag group end (spacers)
+  uint32_t grp_w;  // advance width of a group spacer
   int tray_icon_size;
   // State names that apply to this entry (e.g. "disconnected"), so that
   // "#module.state:hover" rules can be overlaid while it is hovered.
@@ -1864,6 +1868,14 @@ static const struct tm *cached_tm(void) {
   }
   return &tmv;
 }
+
+// Group spacers take space only; the begin spacer later spans the group.
+static EntryGeom layout_group_entry(const ModuleEntry *e, uint32_t x) {
+  return (EntryGeom){.x0 = x, .x1 = x, .x2 = x, .end = x + e->grp_w,
+                     .paint = x};
+}
+
+static uint32_t module_entry_width(const ModuleEntry *e);
 
 // Fill entries for one module id; returns the number of entries added.
 static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
@@ -1934,7 +1946,13 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                                   .st = &g_rt->st_overview, .module = "tags",
                                   .tag = -1};
     } else {
-      for (int i = 0; i < bar->tag_count && n < max; i++) {
+      bool grp = g_rt->ws_group && max - n >= 3;
+      int first = n;
+      if (grp)
+        ents[n++] = (ModuleEntry){.text = "", .st = &g_rt->st_workspaces,
+                                  .module = "workspaces", .tag = -1, .grp = 1};
+      int lim = grp ? max - 1 : max;
+      for (int i = 0; i < bar->tag_count && n < lim; i++) {
         if (g_cfg.only_occupied && !(bar->ctags & (1 << i)) &&
             !(bar->atags & (1 << i)) && !(g_cfg.pinned_tags & (1 << i)))
           continue;
@@ -1961,6 +1979,44 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
         }
         ents[n++] = (ModuleEntry){.text = g_cfg.tag_names[i], .st = st,
                                   .module = "tags", .tag = i};
+      }
+      if (grp) {
+        if (n == first + 1) {
+          n = first; // no visible tags: no group box
+        } else {
+          const ModuleStyle *gs = &g_rt->st_workspaces;
+          // Tag margins only separate tags: no outer margin on the first
+          // (left) and last (right) button; #workspaces padding does that.
+          static ModuleStyle edge[2];
+          ModuleEntry *fe = &ents[first + 1], *le = &ents[n - 1];
+          edge[0] = *fe->st;
+          edge[0].margin_l = 0;
+          if (fe == le) {
+            edge[0].margin_r = 0;
+          } else {
+            edge[1] = *le->st;
+            edge[1].margin_r = 0;
+            le->st = &edge[1];
+          }
+          fe->st = &edge[0];
+          uint32_t bw = 0;
+          for (int k = first + 1; k < n; k++)
+            bw += module_entry_width(&ents[k]);
+          uint32_t lead = (uint32_t)(gs->margin_l + module_inset_l(gs));
+          uint32_t trail = (uint32_t)(gs->margin_r + module_inset_r(gs));
+          uint32_t total = lead + bw + trail, target = total;
+          if (gs->width > 0)
+            target = (uint32_t)module_fixed_outer(gs);
+          if ((int)target < gs->min_width)
+            target = (uint32_t)gs->min_width;
+          uint32_t extra = target > total ? target - total : 0;
+          ents[first].grp_w = lead + extra / 2;
+          ents[first].width = total + extra; // part of the raster cache key
+          ents[n++] = (ModuleEntry){.text = "", .st = &g_rt->st_workspaces,
+                                    .module = "workspaces", .tag = -1,
+                                    .grp = 2,
+                                    .grp_w = trail + extra - extra / 2};
+        }
       }
     }
     break;
@@ -2230,7 +2286,7 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
   static ModuleStyle styles[M_BATTERY + MANGOBAR_MAX_BATTERIES +
                             M_CUSTOM + MANGOBAR_MAX_CUSTOM];
   if (e->is_tray || !e->st || !e->module || strcmp(e->module, "tags") == 0 ||
-      id < 0 || id >= (int)LENGTH(styles))
+      strcmp(e->module, "workspaces") == 0 || id < 0 || id >= (int)LENGTH(styles))
     return;
   // CSS name of the module
   const char *css = strcmp(e->module, "clock.date") == 0      ? "clock"
@@ -2352,6 +2408,8 @@ static void fit_text_width(const char *text, char *out, size_t outsz,
 }
 
 static uint32_t module_entry_width(const ModuleEntry *e) {
+  if (e->grp)
+    return e->grp_w;
   if (e->is_tray)
     return e->width;
   if (!e->text || (!*e->text && !e->st->keep_empty))
@@ -3041,7 +3099,8 @@ static void draw_bar(Bar *bar) {
     }
     ModuleEntry me = scratch[i];
     me.text = text;
-    EntryGeom g = me.is_tray
+    EntryGeom g = me.grp  ? layout_group_entry(&me, x)
+                  : me.is_tray
                       ? layout_tray_entry(bar, &me, x, left_max, buf_h)
                       : layout_module(bar, me.module, me.tag, me.text, me.st, x,
                                       buf_h, left_max);
@@ -3112,7 +3171,8 @@ static void draw_bar(Bar *bar) {
       }
       ModuleEntry me = center_ents[i];
       me.text = text;
-      EntryGeom g = me.is_tray
+      EntryGeom g = me.grp  ? layout_group_entry(&me, cx)
+                    : me.is_tray
                         ? layout_tray_entry(bar, &me, cx, center_max, buf_h)
                         : layout_module(bar, me.module, me.tag, me.text, me.st,
                                         cx, buf_h, center_max);
@@ -3129,7 +3189,8 @@ static void draw_bar(Bar *bar) {
     if (cur_x >= right_edge)
       break;
     ModuleEntry me = right_ents[i];
-    EntryGeom g = me.is_tray
+    EntryGeom g = me.grp  ? layout_group_entry(&me, cur_x)
+                  : me.is_tray
                       ? layout_tray_entry(bar, &me, cur_x, right_edge, buf_h)
                       : layout_module(bar, me.module, me.tag, me.text, me.st,
                                       cur_x, buf_h, right_edge);
@@ -3156,6 +3217,23 @@ static void draw_bar(Bar *bar) {
   bool prev_used[BAR_MAX_SLOTS];
   memset(prev_used, 0, sizeof(prev_used));
   int next_n = 0;
+
+  // Stretch each group's begin spacer over the whole group (backdrop).
+  for (int i = 0; i < laid_n; i++) {
+    if (laid[i].e.grp != 1)
+      continue;
+    for (int j = i + 1; j < laid_n; j++) {
+      if (laid[j].e.grp != 2)
+        continue;
+      const ModuleStyle *gs = laid[i].e.st;
+      EntryGeom *g = &laid[i].g;
+      uint32_t r = laid[j].g.end - (uint32_t)gs->margin_r;
+      g->x1 = g->x0 + (uint32_t)gs->margin_l;
+      g->x2 = r > g->x1 ? r : g->x1;
+      g->paint = g->x2;
+      break;
+    }
+  }
 
   for (int i = 0; i < laid_n && next_n < BAR_MAX_SLOTS; i++) {
     LaidEntry *le = &laid[i];
@@ -5134,7 +5212,7 @@ static Style tooltip_style(void) {
   st = style_overlay(&st, &tt);
   // Per-module: "#cpu #tooltip" / "#cpu > #tooltip" (tags also answers to
   // the #workspaces alias)
-  const char *scopes[2] = {!strcmp(tip.module, "tags") ? "workspaces" : "",
+  const char *scopes[2] = {"",
                            tip.module};
   for (int i = 0; i < 2; i++) {
     if (!scopes[i][0])
@@ -5149,7 +5227,7 @@ static void tooltip_font_begin(void) {
   int size = g_style_sheet.tooltip_font_size;
   const char *fam = g_style_sheet.tooltip_font_family;
   const char *wt = g_style_sheet.tooltip_font_weight;
-  const char *scopes[2] = {!strcmp(tip.module, "tags") ? "workspaces" : "",
+  const char *scopes[2] = {"",
                            tip.module};
   for (int i = 0; i < 2; i++) {
     if (!scopes[i][0])
@@ -8189,7 +8267,8 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
                         &rt->st_mem,     &rt->st_brightness, &rt->st_wireplumber,
                         &rt->st_keymode, &rt->st_keyboardlayout, &rt->st_network,
                         &rt->st_hide_clients, &rt->st_battery, &rt->st_overview,
-                        &rt->st_separator, &rt->st_tray, &rt->st_bar, &rt->st_bar_sel};
+                        &rt->st_separator, &rt->st_tray, &rt->st_bar, &rt->st_bar_sel,
+                        &rt->st_workspaces};
   for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
     all[i]->radius = profile->config.radius_default;
   for (int i = 0; i < MANGOBAR_MAX_CUSTOM; i++) {
@@ -8282,45 +8361,20 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     apply_css_resolved(&rt->st_tags[i],
                        style_resolve_classes(&g_style_sheet, "tags", &names[i],
                                              1, false));
-  // Waybar-style aliases (#workspaces, #workspaces button:hover): overlay only
-  // the #workspaces rules so the "*" defaults don't clobber the #tags styles.
-  apply_css_resolved(&rt->st_tags[0],
-                     style_resolve_module_only(&g_style_sheet, "workspaces",
-                                               "active"));
-  apply_css_resolved(&rt->st_tags[1],
-                     style_resolve_module_only(&g_style_sheet, "workspaces",
-                                               "occupied"));
-  apply_css_resolved(&rt->st_tags[2],
-                     style_resolve_module_only(&g_style_sheet, "workspaces",
-                                               "urgent"));
-  apply_css_resolved(&rt->st_tags[3],
-                     style_resolve_module_only(&g_style_sheet, "workspaces",
-                                               "empty"));
-  apply_css_resolved(&rt->st_tags[4],
-                     style_resolve_module_only(&g_style_sheet, "workspaces",
-                                               "inactive"));
   // Hover overlays take only ":hover" rules: base "*" / "#tags" rules here
   // would override the colors of the tag's state (e.g. #tags.empty).
   Style hov_all = style_resolve_state_only(&g_style_sheet, "*", "hover");
   Style hov_tags = style_resolve_state_only(&g_style_sheet, "tags", "hover");
-  Style hov_ws =
-      style_resolve_state_only(&g_style_sheet, "workspaces", "hover");
-  Style hov_base = style_overlay(&hov_all, &hov_tags);
-  rt->st_tag_hover_css = style_overlay(&hov_base, &hov_ws);
+  rt->st_tag_hover_css = style_overlay(&hov_all, &hov_tags);
   {
     static const char *const tag_states[5] = {"active", "occupied", "urgent",
                                               "empty", "inactive"};
     for (int i = 0; i < 5; i++) {
       const char *cls = tag_states[i];
-      Style a = style_resolve_classes(&g_style_sheet, "tags", &cls, 1, true);
-      Style b =
-          style_resolve_classes(&g_style_sheet, "workspaces", &cls, 1, true);
-      rt->st_tag_state_hover_css[i] = style_overlay(&a, &b);
-      Style c = style_resolve_classes(&g_style_sheet, "tags", &cls, 1, false);
-      Style d =
-          style_resolve_classes(&g_style_sheet, "workspaces", &cls, 1, false);
-      rt->st_tag_state_css[i] = style_overlay(&c, &d);
-      apply_css_resolved(&rt->st_tags[i], d); // "#workspaces:not(.x)"
+      rt->st_tag_state_hover_css[i] =
+          style_resolve_classes(&g_style_sheet, "tags", &cls, 1, true);
+      rt->st_tag_state_css[i] =
+          style_resolve_classes(&g_style_sheet, "tags", &cls, 1, false);
     }
   }
   apply_css(&rt->st_layout, "layout", NULL);
@@ -8372,6 +8426,19 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css(&rt->st_hide_clients, "hideclients", NULL);
   apply_css(&rt->st_battery, "battery", NULL);
   apply_css(&rt->st_overview, "overview", NULL);
+  {
+    ModuleStyle *w = &rt->st_workspaces;
+    w->radius = -1;
+    w->keep_empty = true;
+    // Module-only: global "*" defaults must not leak into the group box.
+    apply_css_resolved(w, style_resolve_module_only(&g_style_sheet,
+                                                    "workspaces", NULL));
+    rt->ws_group = w->bg.alpha || w->bg_gradient || w->pad_l || w->pad_r ||
+                   w->margin_l || w->margin_r || w->width > 0 ||
+                   w->min_width > 0;
+    for (int i = 0; i < 4 && !rt->ws_group; i++)
+      rt->ws_group = w->border_w[i] > 0;
+  }
   apply_css(&rt->st_separator, "separator", NULL);
   apply_css(&rt->st_tray, "tray", NULL);
   apply_css(&rt->st_bar, "bar", NULL);
