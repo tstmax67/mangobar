@@ -728,6 +728,27 @@ static void anim_defaults(AnimationSpec *a) {
   a->easing = (Easing){.25, .1, .25, 1, 0, false};
 }
 
+// Merge `src` into `dst` per property: every property `src` names replaces
+// that property's entry, the others keep theirs. An empty src (`none`) clears.
+static void transition_merge(TransitionList *dst, const TransitionList *src) {
+  if (!src->count) {
+    dst->count = 0;
+    return;
+  }
+  unsigned mask = 0;
+  for (int i = 0; i < src->count; i++)
+    mask |= src->items[i].props;
+  int n = 0;
+  for (int i = 0; i < dst->count; i++) {
+    dst->items[i].props &= ~mask;
+    if (dst->items[i].props)
+      dst->items[n++] = dst->items[i];
+  }
+  dst->count = n;
+  for (int i = 0; i < src->count && dst->count < MANGOBAR_MAX_TRANSITIONS; i++)
+    dst->items[dst->count++] = src->items[i];
+}
+
 static void parse_transition(const char *val, TransitionList *list) {
   char buf[512];
   snprintf(buf, sizeof(buf), "%s", val);
@@ -1225,7 +1246,9 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
   if (apply_border_decl(ss, st, prop, val))
     return;
   if (strcmp(prop, "transition") == 0) {
-    parse_transition(val, &st->transition);
+    TransitionList tl;
+    parse_transition(val, &tl);
+    transition_merge(&st->transition, &tl);
     st->transition_set = true;
   } else if (strcmp(prop, "animation") == 0) {
     parse_animation(val, &st->animation);
@@ -2129,7 +2152,7 @@ static void apply_rule(Style *dst, const StyleRule *r) {
   if (s->text_align_set)
     dst->text_align = s->text_align;
   if (s->transition_set)
-    dst->transition = s->transition;
+    transition_merge(&dst->transition, &s->transition);
   if (s->animation_set) {
     if (!dst->animation_set)
       anim_defaults(&dst->animation);
