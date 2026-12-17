@@ -1,0 +1,455 @@
+uint32_t style_over(uint32_t top, uint32_t bottom) {
+  double ta = (top & 0xff) / 255.0, ba = (bottom & 0xff) / 255.0 * (1 - ta);
+  double a = ta + ba;
+  if (a <= 0)
+    return 0;
+  uint32_t out = (uint32_t)(a * 255 + 0.5);
+  for (int sh = 8; sh < 32; sh += 8)
+    out |= (uint32_t)((((top >> sh) & 0xff) * ta +
+                       ((bottom >> sh) & 0xff) * ba) / a + 0.5) << sh;
+  return out;
+}
+
+// Menus and tooltips draw one color: use the gradient's first one if needed
+void style_solid_bg(Style *s) {
+  if (s->bg_gradient && !s->background_set) {
+    s->background = s->gradient_start;
+    s->background_set = true;
+  }
+}
+
+static void apply_rule(Style *dst, const StyleRule *r) {
+  const Style *s = &r->style;
+  if (s->color_set)
+    dst->color = s->color;
+  if (s->background_set)
+    dst->background = s->background;
+  if (s->image_set) {
+    dst->gradient_start = s->gradient_start;
+    dst->gradient_end = s->gradient_end;
+    dst->gradient_dir = s->gradient_dir;
+    dst->grad_in1 = s->grad_in1;
+    dst->grad_in2 = s->grad_in2;
+    dst->bg_gradient = s->bg_gradient;
+    dst->image_set = true;
+  }
+  if (s->border_color_set)
+    dst->border_color = s->border_color;
+  for (int i = 0; i < 4; i++) {
+    if (s->border_w_set & (1u << i))
+      dst->border_w[i] = s->border_w[i];
+    if (s->border_c_set & (1u << i))
+      dst->border_c[i] = s->border_c[i];
+  }
+  dst->border_w_set |= s->border_w_set;
+  dst->border_c_set |= s->border_c_set;
+  if (s->padding_left_set)
+    dst->padding_left = s->padding_left;
+  if (s->padding_right_set)
+    dst->padding_right = s->padding_right;
+  if (s->margin_top_set)
+    dst->margin_top = s->margin_top;
+  if (s->margin_left_set)
+    dst->margin_left = s->margin_left;
+  if (s->margin_right_set)
+    dst->margin_right = s->margin_right;
+  if (s->radius_set)
+    dst->radius = s->radius;
+  if (s->min_width_set)
+    dst->min_width = s->min_width;
+  if (s->max_width_set)
+    dst->max_width = s->max_width;
+  if (s->width_set)
+    dst->width = s->width;
+  if (s->text_align_set)
+    dst->text_align = s->text_align;
+  if (s->transition_set)
+    transition_merge(&dst->transition, &s->transition);
+  if (s->animation_set) {
+    if (!dst->animation_set)
+      anim_defaults(&dst->animation);
+    AnimationSpec *d = &dst->animation;
+    const AnimationSpec *a = &s->animation;
+    if (s->anim_mask & AN_NAME)
+      memcpy(d->name, a->name, sizeof(d->name));
+    if (s->anim_mask & AN_DUR)
+      d->duration_ms = a->duration_ms;
+    if (s->anim_mask & AN_DELAY)
+      d->delay_ms = a->delay_ms;
+    if (s->anim_mask & AN_ITER)
+      d->iterations = a->iterations;
+    if (s->anim_mask & AN_DIR)
+      d->direction = a->direction;
+    if (s->anim_mask & AN_EASE)
+      d->easing = a->easing;
+    dst->anim_mask |= s->anim_mask;
+  }
+  dst->transition_set |= s->transition_set;
+  dst->animation_set |= s->animation_set;
+  if (s->font_weight_set) {
+    memcpy(dst->font_weight, s->font_weight, sizeof(dst->font_weight));
+    dst->font_weight_set = true;
+  }
+  // A number clears an earlier match(), a match wins over an earlier number
+  if (s->width_set || s->width_match)
+    dst->width_match = s->width_match;
+  if (s->min_width_set || s->min_width_match)
+    dst->min_width_match = s->min_width_match;
+  if (s->padding_left_set || s->padding_left_match)
+    dst->padding_left_match = s->padding_left_match;
+  if (s->padding_right_set || s->padding_right_match)
+    dst->padding_right_match = s->padding_right_match;
+  if (s->font_weight_set || s->font_weight_match)
+    dst->font_weight_match = s->font_weight_match;
+  for (int k = 0; k < MV_COUNT; k++)
+    if (style_sets_numeric(s, k) || s->vmatch[k])
+      dst->vmatch[k] = s->vmatch[k];
+  dst->color_set |= s->color_set;
+  dst->background_set |= s->background_set;
+  dst->border_color_set |= s->border_color_set;
+  dst->padding_left_set |= s->padding_left_set;
+  dst->padding_right_set |= s->padding_right_set;
+  dst->margin_top_set |= s->margin_top_set;
+  dst->margin_left_set |= s->margin_left_set;
+  dst->margin_right_set |= s->margin_right_set;
+  dst->radius_set |= s->radius_set;
+  dst->min_width_set |= s->min_width_set;
+  dst->max_width_set |= s->max_width_set;
+  dst->width_set |= s->width_set;
+  dst->text_align_set |= s->text_align_set;
+}
+
+Style style_overlay(const Style *base, const Style *over) {
+  Style d = *base;
+  StyleRule fake = {.style = *over};
+  apply_rule(&d, &fake);
+  return d;
+}
+
+void style_mask(Style *dst, const Style *by) {
+  if (by->color_set)
+    dst->color_set = false;
+  if (by->image_set)
+    dst->image_set = false;
+  if (by->background_set)
+    dst->background_set = false;
+  if (by->border_color_set)
+    dst->border_color_set = false;
+  if (by->padding_left_set)
+    dst->padding_left_set = false;
+  if (by->padding_right_set)
+    dst->padding_right_set = false;
+  if (by->margin_top_set)
+    dst->margin_top_set = false;
+  if (by->margin_left_set)
+    dst->margin_left_set = false;
+  if (by->margin_right_set)
+    dst->margin_right_set = false;
+  if (by->radius_set)
+    dst->radius_set = false;
+  if (by->min_width_set)
+    dst->min_width_set = false;
+  if (by->max_width_set)
+    dst->max_width_set = false;
+  if (by->width_set)
+    dst->width_set = false;
+  if (by->text_align_set)
+    dst->text_align_set = false;
+  if (by->transition_set)
+    dst->transition_set = false;
+  if (by->animation_set) {
+    dst->anim_mask &= (unsigned char)~by->anim_mask;
+    dst->animation_set = dst->anim_mask != 0;
+  }
+  if (by->font_weight_set)
+    dst->font_weight_set = false;
+  if (by->width_set || by->width_match)
+    dst->width_match = 0;
+  if (by->min_width_set || by->min_width_match)
+    dst->min_width_match = 0;
+  if (by->padding_left_set || by->padding_left_match)
+    dst->padding_left_match = 0;
+  if (by->padding_right_set || by->padding_right_match)
+    dst->padding_right_match = 0;
+  if (by->font_weight_set || by->font_weight_match)
+    dst->font_weight_match = 0;
+  for (int k = 0; k < MV_COUNT; k++)
+    if (style_sets_numeric(by, k) || by->vmatch[k])
+      dst->vmatch[k] = 0;
+  dst->border_w_set &= (unsigned char)~by->border_w_set;
+  dst->border_c_set &= (unsigned char)~by->border_c_set;
+}
+
+// Number of class conditions in `sel` if it matches, else 0.
+static int match_classes(const char *sel, const char *const *classes, int count,
+                         bool hover) {
+  int spec = 0;
+  bool is_hover = false;
+  for (const char *p = sel; *p;) {
+    bool negate = false;
+    if (strncmp(p, ":hover", 6) == 0 || (p == sel && strcmp(p, "hover") == 0)) {
+      is_hover = true;
+      p += *p == ':' ? 6 : 5;
+      continue;
+    }
+    // The selector parser drops the colon of a leading ":not"
+    if (strncmp(p, ":not(.", 6) == 0 ||
+        (p == sel && strncmp(p, "not(.", 5) == 0)) {
+      negate = true;
+      p += *p == ':' ? 6 : 5;
+    } else if (*p == '.') {
+      p++;
+    }
+    size_t len = strcspn(p, ".:)");
+    if (!len)
+      return 0;
+    bool found = false;
+    for (int i = 0; i < count; i++)
+      if (strlen(classes[i]) == len && strncmp(classes[i], p, len) == 0)
+        found = true;
+    if (found == negate)
+      return 0;
+    p += len;
+    if (negate && *p++ != ')')
+      return 0;
+    spec++;
+  }
+  return is_hover == hover ? spec : 0;
+}
+
+Style style_resolve_classes(const StyleSheet *ss, const char *module,
+                            const char *const *classes, int count,
+                            bool hover) {
+  Style s = {0};
+  // More class conditions win, then file order. Match each rule once.
+  int idx[128];
+  unsigned char sp[128];
+  int n = 0;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (r->parent[0] || strcmp(r->module, module) != 0)
+      continue;
+    int m = match_classes(r->state, classes, count, hover);
+    if (m < 1 || m > 4)
+      continue;
+    if (n == 128) { // pathological sheet: slow exact path
+      Style t = {0};
+      for (int spec = 1; spec <= 4; spec++)
+        for (int j = 0; j < ss->rule_count; j++) {
+          const StyleRule *q = &ss->rules[j];
+          if (!q->parent[0] && strcmp(q->module, module) == 0 &&
+              match_classes(q->state, classes, count, hover) == spec)
+            apply_rule(&t, q);
+        }
+      return t;
+    }
+    idx[n] = i;
+    sp[n++] = (unsigned char)m;
+  }
+  for (int spec = 1; spec <= 4; spec++)
+    for (int k = 0; k < n; k++)
+      if (sp[k] == spec)
+        apply_rule(&s, &ss->rules[idx[k]]);
+  return s;
+}
+
+Style style_resolve(const StyleSheet *ss, const char *module,
+                    const char *state) {
+  Style s = {0};
+  // 1. "*" rules
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (r->parent[0])
+      continue;
+    if (strcmp(r->module, "*") == 0 &&
+        (r->state[0] == '\0' ||
+         (state && strcmp(r->state, state) == 0)))
+      apply_rule(&s, r);
+  }
+  // 2. "#module"
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (r->parent[0])
+      continue;
+    if (strcmp(r->module, module) == 0 && r->state[0] == '\0')
+      apply_rule(&s, r);
+  }
+  // 3. "#module.state"
+  if (state && state[0]) {
+    for (int i = 0; i < ss->rule_count; i++) {
+      const StyleRule *r = &ss->rules[i];
+      if (r->parent[0])
+        continue;
+      if (strcmp(r->module, module) == 0 &&
+          strcmp(r->state, state) == 0)
+        apply_rule(&s, r);
+    }
+  }
+  return s;
+}
+
+Style style_resolve_module_only(const StyleSheet *ss, const char *module,
+                                const char *state) {
+  Style s = {0};
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (r->parent[0])
+      continue;
+    if (strcmp(r->module, module) == 0 && r->state[0] == '\0')
+      apply_rule(&s, r);
+  }
+  if (state && state[0]) {
+    for (int i = 0; i < ss->rule_count; i++) {
+      const StyleRule *r = &ss->rules[i];
+      if (r->parent[0])
+        continue;
+      if (strcmp(r->module, module) == 0 && strcmp(r->state, state) == 0)
+        apply_rule(&s, r);
+    }
+  }
+  return s;
+}
+
+Style style_resolve_scoped(const StyleSheet *ss, const char *parent,
+                           const char *module, const char *state) {
+  Style s = style_resolve_module_only(ss, module, state);
+  if (!parent || !parent[0])
+    return s;
+  // Plain rules first, then state rules, so "#p #m.state" beats "#p #m"
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < ss->rule_count; i++) {
+      const StyleRule *r = &ss->rules[i];
+      if (!r->parent[0] || strcmp(r->parent, parent) != 0 ||
+          strcmp(r->module, module) != 0)
+        continue;
+      if (pass == 0 ? r->state[0] == '\0'
+                    : (state && state[0] && strcmp(r->state, state) == 0))
+        apply_rule(&s, r);
+    }
+  }
+  return s;
+}
+
+void style_tooltip_font(const StyleSheet *ss, const char *parent, int *size,
+                        const char **family, const char **weight) {
+  if (!parent || !parent[0])
+    return;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (!r->parent[0] || strcmp(r->parent, parent) != 0 ||
+        strcmp(r->module, "tooltip") != 0)
+      continue;
+    if (r->tip_font_size)
+      *size = r->tip_font_size;
+    if (r->tip_font_family[0])
+      *family = r->tip_font_family;
+    if (r->tip_font_weight[0])
+      *weight = r->tip_font_weight;
+  }
+}
+
+// Map a CSS font-weight (keyword or number) to a fontconfig weight name.
+// Unknown values are passed through so fontconfig names still work.
+static const char *css_weight_to_fc(const char *w) {
+  if (!w || !*w || !strcasecmp(w, "normal") || !strcasecmp(w, "regular") ||
+      !strcmp(w, "400"))
+    return "regular";
+  if (!strcasecmp(w, "bold") || !strcmp(w, "700"))
+    return "bold";
+  if (!strcmp(w, "100") || !strcmp(w, "200"))
+    return "light";
+  if (!strcmp(w, "300"))
+    return "light";
+  if (!strcmp(w, "500"))
+    return "medium";
+  if (!strcmp(w, "600"))
+    return "demibold";
+  if (!strcmp(w, "800") || !strcmp(w, "900"))
+    return "extrabold";
+  return w;
+}
+
+const char *style_font_string(const StyleSheet *ss, const char *fallback) {
+  if (!ss->font_set || !ss->font_family[0])
+    return fallback;
+  static char buf[256];
+  const char *weight = ss->font_weight[0] ? ss->font_weight : "Regular";
+  double size = ss->font_size > 0 ? ss->font_size : 12;
+  // fcft format: family:style=Name:weight=fc-weight:size=N
+  // `style=` only matches a face literally named so (e.g. "Bold"), and is not
+  // applied to fallback fonts (such as a Nerd Font symbols font with only a
+  // Regular face). `weight=` is a real fontconfig weight, so fallback fonts
+  // are matched by weight and fontconfig can synthesize bold for them.
+  snprintf(buf, sizeof(buf), "%s:style=%s:weight=%s:size=%g", ss->font_family,
+           weight, css_weight_to_fc(weight), size);
+  return buf;
+}
+
+void style_font_with_weight(const char *base, const char *weight, char *out,
+                            size_t outsz) {
+  if (!outsz)
+    return;
+  const char *colon = strchr(base, ':');
+  size_t famlen = colon ? (size_t)(colon - base) : strlen(base);
+  const char *fc = css_weight_to_fc(weight);
+  const char *style = strcmp(fc, "regular") == 0 ? "Regular" : weight;
+  int n = snprintf(out, outsz, "%.*s:style=%s:weight=%s", (int)famlen, base,
+                   style, fc);
+  // Keep every other token (size=, pixelsize=, ...), drop the old style/weight.
+  const char *p = colon;
+  while (p && *p == ':') {
+    p++;
+    const char *e = strchr(p, ':');
+    size_t len = e ? (size_t)(e - p) : strlen(p);
+    if (len && strncmp(p, "style=", 6) && strncmp(p, "weight=", 7) && n >= 0 &&
+        (size_t)n < outsz)
+      n += snprintf(out + n, outsz - (size_t)n, ":%.*s", (int)len, p);
+    p = e;
+  }
+}
+
+int style_find_default_path(char *out, size_t outsz) {
+  // 1. $MANGOBAR_CSS
+  const char *env = getenv("MANGOBAR_CSS");
+  if (env && *env && access(env, R_OK) == 0) {
+    strncpy(out, env, outsz - 1);
+    out[outsz - 1] = '\0';
+    return 0;
+  }
+  // 2. $XDG_CONFIG_HOME/mangobar/style.css
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  char path[512];
+  if (xdg && *xdg) {
+    snprintf(path, sizeof(path), "%s/mangobar/style.css", xdg);
+    if (access(path, R_OK) == 0) {
+      strncpy(out, path, outsz - 1);
+      out[outsz - 1] = '\0';
+      return 0;
+    }
+  }
+  // 3. ~/.config/mangobar/style.css
+  const char *home = getenv("HOME");
+  if (home && *home) {
+    snprintf(path, sizeof(path), "%s/.config/mangobar/style.css", home);
+    if (access(path, R_OK) == 0) {
+      strncpy(out, path, outsz - 1);
+      out[outsz - 1] = '\0';
+      return 0;
+    }
+  }
+  return -1;
+}
+
+Style style_resolve_state_only(const StyleSheet *ss, const char *module,
+                               const char *state) {
+  Style s = {0};
+  if (!state || !state[0])
+    return s;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (!r->parent[0] && strcmp(r->module, module) == 0 &&
+        strcmp(r->state, state) == 0)
+      apply_rule(&s, r);
+  }
+  return s;
+}
