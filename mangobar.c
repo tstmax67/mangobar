@@ -2110,20 +2110,6 @@ static int append_tag_entries(const Bar *bar, ModuleEntry *ents, int max) {
     if (n == first + 1) {
       n = first; // no visible tags: no group box
     } else {
-      // Tag margins only separate tags: no outer margin on the first
-      // (left) and last (right) button; #workspaces padding does that.
-      static ModuleStyle edge[2];
-      ModuleEntry *fe = &ents[first + 1], *le = &ents[n - 1];
-      edge[0] = *fe->st;
-      edge[0].margin_l = 0;
-      if (fe == le) {
-        edge[0].margin_r = 0;
-      } else {
-        edge[1] = *le->st;
-        edge[1].margin_r = 0;
-        le->st = &edge[1];
-      }
-      fe->st = &edge[0];
       uint32_t bw = 0;
       for (int k = first + 1; k < n; k++)
         bw += module_entry_width(&ents[k]);
