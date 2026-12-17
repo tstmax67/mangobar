@@ -307,7 +307,7 @@ static void tooltip_draw(void) {
   if (st.color_set)
     argb_to_rgb(st.color, &fg_r, &fg_g, &fg_b);
   double w = tip.width, h = tip.height;
-  double rad = 8;
+  double rad = 0;
   if (st.radius_set)
     rad = st.radius < 0 ? h / 2 : st.radius; // -1 = pill
   if (rad > h / 2)

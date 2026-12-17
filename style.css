@@ -23,13 +23,10 @@
     color: #ebdbb2;
     background-color: #504945;
     padding: 0px 10px;
-    margin: 5px 1px;
-    border-radius: 100px;
 }
 
 #bar {
     background: none;
-    margin: 5px 10px;
 }
 #bar.sel {
     background: none;
@@ -68,8 +65,6 @@
     padding: 0px 12px;
     background-color: #bd788a;
     color: #111111;
-    min-width: 34px;
-    margin: 5px 5px;
 }
 
 /* Window title */

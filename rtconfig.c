@@ -872,7 +872,7 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->buffer_scale = 1;
   snprintf(cfg->font, sizeof(cfg->font), "%s",
            "Maple Mono NF CN:style=Bold:size=24");
-  cfg->radius_default = 4;
+  cfg->radius_default = 0;
   cfg->layer = 2; // TOP
   cfg->max_title_len = 50;
   cfg->sys_interval = 2;

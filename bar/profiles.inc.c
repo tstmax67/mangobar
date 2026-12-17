@@ -134,10 +134,6 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   for (int i = 0; i < MANGOBAR_MAX_CUSTOM; i++) {
     rt->st_custom[i].radius = profile->config.radius_default;
   }
-  // Tags/layout default to pill shape; CSS border-radius overrides this.
-  for (int i = 0; i < 5; i++)
-    rt->st_tags[i].radius = -1;
-  rt->st_layout.radius = -1;
   for (int i = 0; i < 5; i++)
     rt->st_tags[i].center = true;
   rt->st_layout.center = true;
@@ -204,9 +200,12 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   hex_to_pixman(separator_bg_color_hex, &rt->st_separator.bg);
 
   hex_to_pixman(middle_bg_color_hex, &rt->st_bar.bg);
-  hex_to_pixman(middle_bg_color_hex, &rt->st_bar.fg);
   hex_to_pixman(middle_bg_sel_color_hex, &rt->st_bar_sel.bg);
-  hex_to_pixman(middle_bg_sel_color_hex, &rt->st_bar_sel.fg);
+  // #bar only supports bg, padding and margin; defaults are 0.
+  rt->st_bar.pad_l = rt->st_bar.pad_r = 0;
+  rt->st_bar.margin_l = rt->st_bar.margin_r = 0;
+  rt->st_bar_sel.pad_l = rt->st_bar_sel.pad_r = 0;
+  rt->st_bar_sel.margin_l = rt->st_bar_sel.margin_r = 0;
 
   if (!g_style_sheet.loaded)
     return;
@@ -290,7 +289,6 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css(&rt->st_overview, "overview", NULL);
   {
     ModuleStyle *w = &rt->st_workspaces;
-    w->radius = -1;
     w->keep_empty = true;
     // Module-only: global "*" defaults must not leak into the group box.
     apply_css_resolved(w, style_resolve_module_only(&g_style_sheet,
@@ -317,8 +315,14 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   }
   apply_css(&rt->st_separator, "separator", NULL);
   apply_css(&rt->st_tray, "tray", NULL);
-  apply_css(&rt->st_bar, "bar", NULL);
-  apply_css(&rt->st_bar_sel, "bar", "sel");
+  // No "*" defaults for #bar: only its own rules apply.
+  {
+    Style bs = style_resolve_module_only(&g_style_sheet, "bar", NULL);
+    Style bss = style_resolve_module_only(&g_style_sheet, "bar", "sel");
+    bs.color_set = bss.color_set = false;
+    apply_css_resolved(&rt->st_bar, bs);
+    apply_css_resolved(&rt->st_bar_sel, style_overlay(&bs, &bss));
+  }
   for (int i = 0; i < profile->config.custom_count; i++) {
     if (!profile->config.customs[i].enabled)
       continue;
@@ -360,7 +364,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
         match_resolve_static(rt, &rt->st_custom[i], true, 0);
   }
 
-  Style bar_s = style_resolve(&g_style_sheet, "bar", "");
+  Style bar_s = style_resolve_module_only(&g_style_sheet, "bar", NULL);
   rt->bar_top = 0;
   rt->bar_left = bar_s.margin_left_set ? (uint32_t)bar_s.margin_left : 0;
   rt->bar_right = bar_s.margin_right_set ? (uint32_t)bar_s.margin_right : 0;
