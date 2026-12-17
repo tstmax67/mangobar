@@ -380,8 +380,8 @@ static void parse_selector(const char *sel, char *module, size_t msz,
   }
 }
 
-// True when any selector of the list is `*` or `#bar`, i.e. addresses the whole
-// bar rather than one module. Used to scope the global font-weight.
+// True when any selector of the list is `*`, i.e. addresses the whole bar
+// rather than one module. Used to scope the global font-weight.
 static bool selector_targets_whole_bar(const char *sel) {
   const char *p = sel;
   while (*p) {
@@ -394,7 +394,28 @@ static bool selector_targets_whole_bar(const char *sel) {
     while (e > s && isspace((unsigned char)e[-1]))
       e--;
     size_t n = (size_t)(e - s);
-    if ((n == 1 && *s == '*') || (n == 4 && strncmp(s, "#bar", 4) == 0))
+    if (n == 1 && *s == '*')
+      return true;
+  }
+  return false;
+}
+
+// True when any selector of the list is `#bar` itself (optionally with a
+// :state or .class suffix), not a descendant such as `#bar #tooltip`.
+static bool selector_is_bar(const char *sel) {
+  const char *p = sel;
+  while (*p) {
+    while (*p && (isspace((unsigned char)*p) || *p == ','))
+      p++;
+    const char *s = p;
+    while (*p && *p != ',')
+      p++;
+    const char *e = p;
+    while (e > s && isspace((unsigned char)e[-1]))
+      e--;
+    size_t n = (size_t)(e - s);
+    if (n >= 4 && strncmp(s, "#bar", 4) == 0 &&
+        (n == 4 || s[4] == ':' || s[4] == '.'))
       return true;
   }
   return false;
@@ -583,6 +604,7 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
     s_decl_tooltip = is_tooltip_rule;
     s_font_weight_global = selector_targets_whole_bar(selector);
     bool is_box_rule = strstr(selector, "#modules-") != NULL;
+    bool is_bar_rule = selector_is_bar(selector);
 
     // Declaration block
     Style decl = {0};
@@ -594,6 +616,9 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       if (!next_decl(&p, prop, sizeof(prop), val, sizeof(val), &vp))
         break;
       // Fonts other than the weight are global: a container must not set them
+      // Fonts are not supported in #bar rules: silently ignored
+      if (is_bar_rule && strncmp(prop, "font-", 5) == 0)
+        continue;
       if (is_box_rule && (strcmp(prop, "font-size") == 0 ||
                           strcmp(prop, "font-family") == 0)) {
         style_warn_once("'%s' is not supported in #modules-* rules (ignored)",

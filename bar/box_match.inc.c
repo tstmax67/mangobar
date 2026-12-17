@@ -82,11 +82,9 @@ static int build_box(Bar *bar, int k, const int *order, int count,
   if (!g_rt->box_on[k])
     return build_module_entries(bar, order, count, ents, MAX_MODULE_ENTRIES,
                                 texts, names, text_n, name_n);
-  g_box = k;
   int n = build_module_entries(bar, order, count, ents + 1,
                                MAX_MODULE_ENTRIES - 2, texts, names, text_n,
                                name_n);
-  g_box = -1;
   uint32_t w = 0;
   for (int i = 1; i <= n; i++)
     w += module_entry_width(&ents[i]);

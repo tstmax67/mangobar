@@ -463,65 +463,6 @@ static inline bool entry_is_tag_button(const ModuleEntry *e) {
   return e->tag >= 0 && e->module && strcmp(e->module, "tags") == 0;
 }
 
-static int g_box = -1; // container being built (0..2), -1 = none
-
-// Give a child the container's color / font-weight / text-align, unless a rule
-// of the module itself ("*" does not count) sets that property.
-static void box_inherit(const Bar *bar, ModuleEntry *e, ModuleStyle *out) {
-  int k = g_box;
-  if (e->grp || e->is_tray || !e->st || !e->module ||
-      !(g_rt->box_fg[k] || g_rt->box_fw[k] || g_rt->box_ta[k]))
-    return;
-  const char *css = strncmp(e->module, "clock", 5) == 0       ? "clock"
-                    : strncmp(e->module, "battery#", 8) == 0 ? "battery"
-                                                             : e->module;
-  bool btn = entry_is_tag_button(e);
-  if (!btn && strcmp(css, "tags") == 0)
-    css = "overview";
-  bool hover = btn ? bar->hover_tag == e->tag
-                   : strcmp(e->module, bar->hover_module) == 0;
-  Style own = style_resolve_module_only(&g_style_sheet, css, NULL), s;
-  int n = 0;
-  while (n < 4 && e->hover_states[n])
-    n++;
-  s = style_resolve_classes(&g_style_sheet, css, e->hover_states, n, false);
-  own = style_overlay(&own, &s);
-  if (strcmp(e->module, "clock.date") == 0) {
-    s = style_resolve_module_only(&g_style_sheet, "clock", "date");
-    own = style_overlay(&own, &s);
-  }
-  if (btn) {
-    static const char *const names[5] = {"active", "occupied", "urgent",
-                                         "empty", "inactive"};
-    int i = (bar->urg & (1 << e->tag))     ? 2
-            : (bar->mtags & (1 << e->tag)) ? 0
-            : (bar->ctags & (1 << e->tag)) ? 1
-                                           : 3;
-    const char *cls = names[i];
-    s = style_resolve_classes(&g_style_sheet, css, &cls, 1, false);
-    own = style_overlay(&own, &s);
-    if (hover) {
-      s = style_resolve_classes(&g_style_sheet, css, &cls, 1, true);
-      own = style_overlay(&own, &s);
-    }
-  }
-  if (hover) {
-    s = style_resolve_state_only(&g_style_sheet, css, "hover");
-    own = style_overlay(&own, &s);
-    s = style_resolve_classes(&g_style_sheet, css, e->hover_states, n, true);
-    own = style_overlay(&own, &s);
-  }
-  const ModuleStyle *box = &g_rt->st_box[k];
-  *out = *e->st;
-  if (g_rt->box_fg[k] && !own.color_set && !own.vmatch[MV_COLOR])
-    out->fg = box->fg;
-  if (g_rt->box_fw[k] && !own.font_weight_set && !own.font_weight_match)
-    memcpy(out->font_weight, box->font_weight, sizeof(out->font_weight));
-  if (g_rt->box_ta[k] && !own.text_align_set && !own.vmatch[MV_ALIGN])
-    out->text_align = box->text_align;
-  e->st = out;
-}
-
 static int build_module_entries(Bar *bar, const int *order, int count,
                                 ModuleEntry *ents, int max,
                                 char (*texts)[256], char (*names)[96],
@@ -559,11 +500,6 @@ static int build_module_entries(Bar *bar, const int *order, int count,
         match_refresh(&hover_st);
         e->st = &hover_st;
       }
-    }
-    if (g_box >= 0) {
-      static ModuleStyle inh[3][MAX_MODULE_ENTRIES];
-      for (int j = first; j < n; j++)
-        box_inherit(bar, &ents[j], &inh[g_box][j]);
     }
     // CSS max-width: ellipsize the text so the module box (text + padding +
     // margins) fits. Uses a spare text slot, so shared strings stay intact.

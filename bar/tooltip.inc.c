@@ -204,16 +204,12 @@ static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
   return out[0] != '\0';
 }
 
-// Tooltip style, per property: #tooltip, then #bar, then "*", then the
-// built-in bar defaults.
+// Tooltip style, per property: #tooltip, then "#<module> #tooltip", then the
+// built-in defaults.
 static Style tooltip_style(void) {
   Style base = {0};
-  Style bar = style_resolve_module_only(&g_style_sheet, "bar", "");
-  Style star = style_resolve(&g_style_sheet, "*", "");
   Style tt = style_resolve_module_only(&g_style_sheet, "tooltip", "");
-  Style st = style_overlay(&base, &star);
-  st = style_overlay(&st, &bar);
-  st = style_overlay(&st, &tt);
+  Style st = style_overlay(&base, &tt);
   // Per-module: "#cpu #tooltip" / "#cpu > #tooltip" (tags also answers to
   // the #workspaces alias)
   const char *scopes[2] = {"",

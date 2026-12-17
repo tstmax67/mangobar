@@ -24,7 +24,7 @@ typedef struct {
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
   ModuleStyle st_workspaces; // whole tag group (#workspaces)
   ModuleStyle st_box[3]; // #modules-left / -center / -right
-  bool box_on[3], box_fg[3], box_fw[3], box_ta[3]; // has rules / inherits
+  bool box_on[3]; // has rules
   ModuleStyle st_tags_base;  // plain #tags rule: what match(#tags) refers to
   // match(#id) targets, by StyleSheet.match_ids index; NULL = unknown module
   ModuleStyle *match_tgt[MANGOBAR_MAX_MATCH_IDS];

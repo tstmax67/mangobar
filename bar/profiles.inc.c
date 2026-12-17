@@ -75,49 +75,6 @@ static void apply_css(ModuleStyle *ms, const char *module, const char *state) {
   apply_css_resolved(ms, style_resolve(&g_style_sheet, module, state));
 }
 
-// Store what a module inherits from its container in its base style, so that
-// match() on it sees the inherited color / font-weight / text-align.
-static void box_inherit_targets(ProfileRuntime *rt) {
-  static const char *const ids[] = {
-      [M_TAGS] = "tags",           [M_LAYOUT] = "layout",
-      [M_TITLE] = "title",         [M_TRAY] = "tray",
-      [M_CPU] = "cpu",             [M_MEM] = "mem",
-      [M_BRIGHTNESS] = "brightness", [M_WIREPLUMBER] = "wireplumber",
-      [M_CLOCK_TIME] = "clock",    [M_CLOCK_DATE] = "clock.date",
-      [M_KEYMODE] = "keymode",     [M_KBLAYOUT] = "keyboardlayout",
-      [M_NETWORK] = "network",     [M_HIDE_CLIENTS] = "hideclients",
-      [M_BATTERY] = "battery"};
-  const MangoConfig *c = &rt->profile->config;
-  const int *order[3] = {c->left_order, c->center_order, c->right_order};
-  const int count[3] = {c->left_count, c->center_count, c->right_count};
-  for (int k = 0; k < 3; k++)
-    for (int i = 0; i < count[k]; i++) {
-      int id = order[k][i];
-      char name[96] = "";
-      if (id >= M_CUSTOM && id < M_CUSTOM + MANGOBAR_MAX_CUSTOM)
-        snprintf(name, sizeof(name), "custom-%s",
-                 c->customs[id - M_CUSTOM].name);
-      else if (id >= M_BATTERY && id < M_BATTERY + MANGOBAR_MAX_BATTERIES)
-        snprintf(name, sizeof(name), "battery");
-      else if (id > M_NONE && id < M_BATTERY && ids[id])
-        snprintf(name, sizeof(name), "%s", ids[id]);
-      ModuleStyle *ms = match_target_style(rt, name);
-      if (!ms)
-        continue;
-      bool date = strcmp(name, "clock.date") == 0;
-      const char *css = date ? "clock" : name;
-      Style own = style_resolve_module_only(&g_style_sheet, css,
-                                            date ? "date" : NULL);
-      const ModuleStyle *box = &rt->st_box[k];
-      if (rt->box_fg[k] && !own.color_set && !own.vmatch[MV_COLOR])
-        ms->fg = box->fg;
-      if (rt->box_fw[k] && !own.font_weight_set && !own.font_weight_match)
-        memcpy(ms->font_weight, box->font_weight, sizeof(ms->font_weight));
-      if (rt->box_ta[k] && !own.text_align_set && !own.vmatch[MV_ALIGN])
-        ms->text_align = box->text_align;
-    }
-}
-
 static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile) {
   rt->profile = profile;
   ModuleStyle *all[] = {&rt->st_tags[0], &rt->st_tags[1], &rt->st_tags[2],
@@ -305,9 +262,6 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     Style bs = style_resolve_module_only(&g_style_sheet, box_ids[k], NULL);
     apply_css_resolved(&rt->st_box[k], bs);
     rt->st_box[k].keep_empty = true;
-    rt->box_fg[k] = bs.color_set || bs.vmatch[MV_COLOR];
-    rt->box_fw[k] = bs.font_weight_set || bs.font_weight_match;
-    rt->box_ta[k] = bs.text_align_set || bs.vmatch[MV_ALIGN];
     for (int i = 0; i < g_style_sheet.rule_count; i++)
       if (!g_style_sheet.rules[i].parent[0] &&
           strcmp(g_style_sheet.rules[i].module, box_ids[k]) == 0)
@@ -340,10 +294,9 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
       style_warn_once("match(#%s): unknown module, ignored", id);
   }
   if (g_style_sheet.match_count) {
-    for (int k = 0; k < 3; k++) // containers first: their values are inherited
+    for (int k = 0; k < 3; k++) // containers first
       if (rt->st_box[k].match_static)
         match_resolve_static(rt, &rt->st_box[k], true, 0);
-    box_inherit_targets(rt);
     ModuleStyle *every[] = {
         &rt->st_tags[0], &rt->st_tags[1], &rt->st_tags[2], &rt->st_tags[3],
         &rt->st_tags[4], &rt->st_tags_base, &rt->st_layout, &rt->st_title,
