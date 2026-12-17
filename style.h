@@ -79,8 +79,8 @@ typedef struct {
     int margin_right;
     int radius; // corner radius; -1 = pill, >=0 explicit (0 = square)
     int min_width; // minimum module width
-    int max_width; // maximum module width (text is ellipsized); 0 = none
-    int width; // fixed outer width (border-box, incl. margins); 0 = auto
+    int max_width; // maximum content width (text is ellipsized); 0 = none, -1 = explicit 0
+    int width; // fixed content width; 0 = auto, -1 = explicit 0 (module takes 0 width)
     int text_align; // 1=left 2=center 3=right (valid when text_align_set)
     bool color_set;
     bool background_set;

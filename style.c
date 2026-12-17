@@ -775,6 +775,16 @@ static void parse_transition(const char *val, TransitionList *list) {
   }
 }
 
+// width / max-width value: a literal 0 is kept as -1 (content 0 wide, wins
+// over everything); `auto` / `none` / negative mean unset (0).
+static int zero_width_value(const char *val, int n) {
+  while (isspace((unsigned char)*val))
+    val++;
+  if (isalpha((unsigned char)*val) || n < 0)
+    return 0;
+  return n == 0 ? -1 : n;
+}
+
 // Only the first animation of a comma-separated list is used.
 static void parse_animation(const char *val, AnimationSpec *a) {
   char buf[512];
@@ -1337,17 +1347,15 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
       st->text_align = 0;
     st->text_align_set = st->text_align != 0;
   } else if (strcmp(prop, "width") == 0) {
-    // Fixed outer width (border-box: padding, border and margins are inside
-    // it, so a border never changes the size). `auto` / 0 clears it. It wins
-    // over min-width / max-width wherever it is set.
+    // Fixed content width (padding, border and margins come on top). `auto`
+    // clears it; an explicit 0 is stored as -1 and makes the content 0 wide.
+    // It wins over min-width / max-width wherever it is set.
     int w = parse_int(val);
-    if (w < 0)
-      w = 0;
-    st->width = w;
+    st->width = zero_width_value(val, w);
     st->width_set = true;
     st->width_match = 0;
   } else if (strcmp(prop, "max-width") == 0) {
-    st->max_width = parse_int(val);
+    st->max_width = zero_width_value(val, parse_int(val));
     st->max_width_set = true;
   } else if (strcmp(prop, "min-width") == 0) {
     st->min_width = parse_int(val);

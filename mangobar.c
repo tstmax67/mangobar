@@ -517,7 +517,9 @@ static void match_resolve_static(const ProfileRuntime *rt, ModuleStyle *ms,
       ms->margin_r = t->margin_r;
       break;
     case MV_MAXW:
-      ms->max_width = t->max_width;
+      // The target's max-width; unset (0) counts as an explicit 0 (-1), so
+      // the module takes no width, as `max-width: 0` does.
+      ms->max_width = t->max_width > 0 ? t->max_width : -1;
       break;
     case MV_TRANS:
       ms->transition = t->transition;
@@ -1730,6 +1732,8 @@ static inline int module_inset_r(const ModuleStyle *st) {
 // else the text width raised to min-width. Padding, border and margins are
 // added around it (outer_min is the bar-height floor of tag / layout buttons).
 static inline int module_content_w(const ModuleStyle *st, uint32_t tw) {
+  if (st->width < 0 || st->max_width < 0) // explicit 0: wins over everything
+    return 0;
   if (st->width > 0)
     return st->width;
   return (int)tw < st->min_width ? st->min_width : (int)tw;
@@ -2557,6 +2561,10 @@ static int build_module_entries(Bar *bar, const int *order, int count,
           *text_n >= MAX_MODULE_ENTRIES)
         continue;
       // A fixed width wins over max-width and keeps text clear of borders.
+      if (e->st->width < 0 || e->st->max_width < 0) {
+        e->text = ""; // width / max-width: 0 -> the module takes no width
+        continue;
+      }
       int limit = e->st->width > 0 ? e->st->width : e->st->max_width;
       if (limit <= 0)
         continue;
