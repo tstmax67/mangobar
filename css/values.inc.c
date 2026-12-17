@@ -594,22 +594,3 @@ static int parse_linear_gradient(const StyleSheet *ss, const char *val,
   return parse_color_token(ss, stops[0], c1, 0) &&
          parse_color_token(ss, stops[1], c2, 0);
 }
-
-// Parse 1-2 ints: one value -> all sides; two -> vertical, horizontal
-static void parse_int_pair(const char *s, int *a, int *b) {
-  *a = parse_int(s);
-  *b = *a; // also set when the string has no digits
-  const char *p = s;
-  while (*p && !isdigit((unsigned char)*p))
-    p++;
-  if (!*p)
-    return;
-  while (*p && (isdigit((unsigned char)*p) || *p == '-' || *p == '+'))
-    p++;
-  while (*p && !isdigit((unsigned char)*p))
-    p++;
-  if (*p)
-    *b = parse_int(p);
-  else
-    *b = *a;
-}

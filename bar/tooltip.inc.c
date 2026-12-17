@@ -13,7 +13,7 @@ typedef struct {
   char text[512];
   int x;             // anchor x (output-local, logical)
   uint32_t scale, width, height;
-  int pad_l, pad_r;
+  int pad_l, pad_r, pad_t, pad_b;
   int text_x;        // text origin (centered when min-width widens the box)
   uint64_t since;    // hover start; 0 = idle
   bool shown;
@@ -319,7 +319,7 @@ static void tooltip_draw(void) {
   cairo_fill(cr);
   draw_box_border(cr, 0, 0, w, h, rad, tbw, tbc);
   tooltip_font_begin();
-  menu_draw_text(cr, tip.text, tip.text_x, MENU_PAD_V, fg_r, fg_g, fg_b);
+  menu_draw_text(cr, tip.text, tip.text_x, tip.pad_t, fg_r, fg_g, fg_b);
   tooltip_font_end();
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
@@ -384,6 +384,8 @@ static void tooltip_layout(Bar *bar) {
   Style pst = tooltip_style();
   tip.pad_l = pst.padding_left_set ? pst.padding_left : MENU_PAD_H;
   tip.pad_r = pst.padding_right_set ? pst.padding_right : MENU_PAD_H;
+  tip.pad_t = pst.padding_top_set ? pst.padding_top : MENU_PAD_V;
+  tip.pad_b = pst.padding_bottom_set ? pst.padding_bottom : MENU_PAD_V;
   tip.width = tw + tip.pad_l + tip.pad_r;
   tip.text_x = tip.pad_l;
   if (pst.width_set && pst.width > 0) {
@@ -408,7 +410,7 @@ static void tooltip_layout(Bar *bar) {
                                   : extra / 2);
     tip.width = pst.min_width;
   }
-  tip.height = th + MENU_PAD_V * 2;
+  tip.height = th + tip.pad_t + tip.pad_b;
   int bar_h = bar->logical_h ? (int)bar->logical_h : (int)(bar->height / tip.scale);
   int ml = tip.x - (int)tip.width / 2;
   if (ml + (int)tip.width > bar->out_w)

@@ -1,3 +1,25 @@
+// True while parsing a #tooltip rule: only then padding-top/bottom apply and
+// `padding` follows CSS (1-4 values).
+static bool s_decl_tooltip = false;
+
+// Parse up to 4 whitespace-separated integers; returns the count (>= 1).
+static int parse_int_list(const char *s, int v[4]) {
+  int n = 0;
+  const char *p = s;
+  while (n < 4) {
+    while (*p && !isdigit((unsigned char)*p) && *p != '-' && *p != '+')
+      p++;
+    if (!*p)
+      break;
+    v[n++] = parse_int(p);
+    while (*p && !isspace((unsigned char)*p))
+      p++;
+  }
+  if (!n)
+    v[n++] = parse_int(s);
+  return n;
+}
+
 static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
                        const char *val) {
   uint32_t c;
@@ -135,11 +157,34 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
     st->min_width_set = true;
     st->min_width_match = 0;
   } else if (strcmp(prop, "padding") == 0) {
-    int a, b;
-    parse_int_pair(val, &a, &b);
-    st->padding_left = st->padding_right = b;
+    int v[4], t = 0, r, bt = 0, l;
+    int n = parse_int_list(val, v);
+    if (s_decl_tooltip) { // CSS order: top right bottom left
+      t = v[0];
+      r = n >= 2 ? v[1] : v[0];
+      bt = n >= 3 ? v[2] : v[0];
+      l = n >= 4 ? v[3] : r;
+      st->padding_top = t;
+      st->padding_bottom = bt;
+      st->padding_top_set = st->padding_bottom_set = true;
+    } else { // 1 value: both sides; 2+: right = 1st, left = 2nd
+      r = v[0];
+      l = n >= 2 ? v[1] : v[0];
+    }
+    st->padding_left = l;
+    st->padding_right = r;
     st->padding_left_set = st->padding_right_set = true;
     st->padding_left_match = st->padding_right_match = 0;
+  } else if (strcmp(prop, "padding-top") == 0) {
+    if (s_decl_tooltip) {
+      st->padding_top = parse_int(val);
+      st->padding_top_set = true;
+    }
+  } else if (strcmp(prop, "padding-bottom") == 0) {
+    if (s_decl_tooltip) {
+      st->padding_bottom = parse_int(val);
+      st->padding_bottom_set = true;
+    }
   } else if (strcmp(prop, "padding-left") == 0) {
     st->padding_left = parse_int(val);
     st->padding_left_set = true;
@@ -149,15 +194,12 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
     st->padding_right_set = true;
     st->padding_right_match = 0;
   } else if (strcmp(prop, "margin") == 0) {
-    int a, b;
-    parse_int_pair(val, &a, &b);
-    st->margin_top = a;
-    st->margin_top_set = true;
-    st->margin_left = st->margin_right = b;
+    // 1 value: both sides; 2+: right = 1st, left = 2nd; the rest is ignored
+    int v[4];
+    int n = parse_int_list(val, v);
+    st->margin_right = v[0];
+    st->margin_left = n >= 2 ? v[1] : v[0];
     st->margin_left_set = st->margin_right_set = true;
-  } else if (strcmp(prop, "margin-top") == 0) {
-    st->margin_top = parse_int(val);
-    st->margin_top_set = true;
   } else if (strcmp(prop, "margin-left") == 0) {
     st->margin_left = parse_int(val);
     st->margin_left_set = true;
@@ -442,6 +484,7 @@ static void parse_keyframes(StyleSheet *ss, const char **pp) {
     while (next_decl(&p, prop, sizeof(prop), val, sizeof(val), &vp))
       if (strncmp(prop, "font-", 5) != 0) // fonts are global, not animatable
         apply_decl(ss, &decl, prop, vp);
+    s_decl_tooltip = false;
     char *items[MANGOBAR_MAX_FRAMES];
     int n = split_top(sel, ',', items, MANGOBAR_MAX_FRAMES);
     for (int i = 0; i < n; i++) {
@@ -537,6 +580,7 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       p++;
     bool is_menu_rule = strstr(selector, "menu") != NULL;
     bool is_tooltip_rule = strstr(selector, "#tooltip") != NULL;
+    s_decl_tooltip = is_tooltip_rule;
     s_font_weight_global = selector_targets_whole_bar(selector);
     bool is_box_rule = strstr(selector, "#modules-") != NULL;
 

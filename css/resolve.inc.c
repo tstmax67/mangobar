@@ -47,8 +47,10 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->padding_left = s->padding_left;
   if (s->padding_right_set)
     dst->padding_right = s->padding_right;
-  if (s->margin_top_set)
-    dst->margin_top = s->margin_top;
+  if (s->padding_top_set)
+    dst->padding_top = s->padding_top;
+  if (s->padding_bottom_set)
+    dst->padding_bottom = s->padding_bottom;
   if (s->margin_left_set)
     dst->margin_left = s->margin_left;
   if (s->margin_right_set)
@@ -109,7 +111,8 @@ static void apply_rule(Style *dst, const StyleRule *r) {
   dst->border_color_set |= s->border_color_set;
   dst->padding_left_set |= s->padding_left_set;
   dst->padding_right_set |= s->padding_right_set;
-  dst->margin_top_set |= s->margin_top_set;
+  dst->padding_top_set |= s->padding_top_set;
+  dst->padding_bottom_set |= s->padding_bottom_set;
   dst->margin_left_set |= s->margin_left_set;
   dst->margin_right_set |= s->margin_right_set;
   dst->radius_set |= s->radius_set;
@@ -139,8 +142,10 @@ void style_mask(Style *dst, const Style *by) {
     dst->padding_left_set = false;
   if (by->padding_right_set)
     dst->padding_right_set = false;
-  if (by->margin_top_set)
-    dst->margin_top_set = false;
+  if (by->padding_top_set)
+    dst->padding_top_set = false;
+  if (by->padding_bottom_set)
+    dst->padding_bottom_set = false;
   if (by->margin_left_set)
     dst->margin_left_set = false;
   if (by->margin_right_set)

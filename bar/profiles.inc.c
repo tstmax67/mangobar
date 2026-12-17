@@ -360,9 +360,8 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
         match_resolve_static(rt, &rt->st_custom[i], true, 0);
   }
 
-  // Top margin comes from the #bar CSS margin.
   Style bar_s = style_resolve(&g_style_sheet, "bar", "");
-  rt->bar_top = bar_s.margin_top_set ? bar_s.margin_top : 0;
+  rt->bar_top = 0;
   rt->bar_left = bar_s.margin_left_set ? (uint32_t)bar_s.margin_left : 0;
   rt->bar_right = bar_s.margin_right_set ? (uint32_t)bar_s.margin_right : 0;
   rt->bar_h = (uint32_t)profile->config.bar_height;

@@ -74,7 +74,8 @@ typedef struct {
     uint32_t border_color; // ARGB border (menu)
     int padding_left;
     int padding_right;
-    int margin_top;
+    int padding_top;
+    int padding_bottom;
     int margin_left;
     int margin_right;
     int radius; // corner radius; -1 = pill, >=0 explicit (0 = square)
@@ -87,7 +88,8 @@ typedef struct {
     bool border_color_set;
     bool padding_left_set;
     bool padding_right_set;
-    bool margin_top_set;
+    bool padding_top_set;
+    bool padding_bottom_set;
     bool margin_left_set;
     bool margin_right_set;
     bool radius_set;
