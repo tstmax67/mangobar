@@ -1765,6 +1765,7 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
     bool is_menu_rule = strstr(selector, "menu") != NULL;
     bool is_tooltip_rule = strstr(selector, "#tooltip") != NULL;
     s_font_weight_global = selector_targets_whole_bar(selector);
+    bool is_box_rule = strstr(selector, "#modules-") != NULL;
 
     // Declaration block
     Style decl = {0};
@@ -1775,6 +1776,13 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       char *vp;
       if (!next_decl(&p, prop, sizeof(prop), val, sizeof(val), &vp))
         break;
+      // Fonts other than the weight are global: a container must not set them
+      if (is_box_rule && (strcmp(prop, "font-size") == 0 ||
+                          strcmp(prop, "font-family") == 0)) {
+        style_warn_once("'%s' is not supported in #modules-* rules (ignored)",
+                        prop);
+        continue;
+      }
       if (prop[0]) {
         if (is_tooltip_rule && strcmp(prop, "font-size") == 0)
           tfs = parse_int(vp);
@@ -1910,6 +1918,28 @@ static unsigned char *match_ref(Style *st, int kind, int sub) {
   }
 }
 
+static bool is_container(const char *id) {
+  return strcmp(id, "modules-left") == 0 || strcmp(id, "modules-center") == 0 ||
+         strcmp(id, "modules-right") == 0;
+}
+
+// Containers may only match() containers, and modules only modules.
+static void match_check_containers(StyleSheet *ss) {
+  for (int i = 0; i < ss->rule_count; i++) {
+    StyleRule *r = &ss->rules[i];
+    for (int kind = 0; kind < MK_COUNT; kind++)
+      for (int sb = 0; sb < (kind == MK_WIDTH ? 2 : 1); sb++) {
+        unsigned char *m = match_ref(&r->style, kind, sb);
+        if (*m && is_container(ss->match_ids[*m - 1]) != is_container(r->module)) {
+          style_warn_once("match(#%s) in '#%s': containers and modules cannot "
+                          "match() each other (ignored)",
+                          ss->match_ids[*m - 1], r->module);
+          *m = 0;
+        }
+      }
+  }
+}
+
 // Depth-first search for a cycle of kind `kind`; fills path[] / *plen.
 static bool match_dfs(unsigned adj[], unsigned char state[], int n, int u,
                       int path[], int *plen) {
@@ -1937,6 +1967,7 @@ static bool match_dfs(unsigned adj[], unsigned char state[], int n, int u,
 // Drop every match() that is part of a reference loop (each distinct loop is
 // reported once), then note whether a width match is left.
 static void match_check_loops(StyleSheet *ss) {
+  match_check_containers(ss);
   int n = ss->match_count;
   if (!n) {
     ss->match_width = false;

@@ -392,6 +392,8 @@ typedef struct {
   ModuleStyle st_custom[MANGOBAR_MAX_CUSTOM];
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
   ModuleStyle st_workspaces; // whole tag group (#workspaces)
+  ModuleStyle st_box[3]; // #modules-left / -center / -right
+  bool box_on[3], box_fg[3], box_fw[3], box_ta[3]; // has rules / inherits
   ModuleStyle st_tags_base;  // plain #tags rule: what match(#tags) refers to
   // match(#id) targets, by StyleSheet.match_ids index; NULL = unknown module
   ModuleStyle *match_tgt[MANGOBAR_MAX_MATCH_IDS];
@@ -410,6 +412,9 @@ static ProfileRuntime *g_rt; // profile runtime for the bar being drawn
 static MangoConfigSet g_config_set;
 static ProfileRuntime *g_runtimes; // one per profile, indexed by pointer diff
 
+static const char *const box_ids[3] = {"modules-left", "modules-center",
+                                       "modules-right"};
+
 // ---------- match(#module) ----------
 // Style of the module a match(#id) refers to; the one place that maps a CSS
 // id to its ModuleStyle. #tags is its plain rule (not one tag state), and
@@ -421,6 +426,9 @@ static ModuleStyle *match_target_style(ProfileRuntime *rt, const char *id) {
   } tbl[] = {
       {"tags", offsetof(ProfileRuntime, st_tags_base)},
       {"workspaces", offsetof(ProfileRuntime, st_workspaces)},
+      {"modules-left", offsetof(ProfileRuntime, st_box[0])},
+      {"modules-center", offsetof(ProfileRuntime, st_box[1])},
+      {"modules-right", offsetof(ProfileRuntime, st_box[2])},
       {"overview", offsetof(ProfileRuntime, st_overview)},
       {"layout", offsetof(ProfileRuntime, st_layout)},
       {"title", offsetof(ProfileRuntime, st_title)},
@@ -1985,10 +1993,11 @@ typedef struct {
   int tag;
   bool is_tray;
   uint32_t width;
-  uint8_t grp;     // 1 = tag group begin, 2 = tag group end (spacers)
+  uint8_t grp;     // spacers: 1/2 = tag group, 3/4 = container begin/end
   uint32_t grp_w;  // advance width of a group spacer
   uint32_t grp_bw; // begin spacer: total width of the tag buttons
   uint32_t grp_cw; // begin spacer: content width of the group
+  bool cut;        // does not fit its container's width / max-width
   int tray_icon_size;
   // State names that apply to this entry (e.g. "disconnected"), so that
   // "#module.state:hover" rules can be overlaid while it is hovered.
@@ -2501,6 +2510,69 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
   e->st = &styles[id];
 }
 
+static inline bool entry_is_tag_button(const ModuleEntry *e) {
+  return e->tag >= 0 && e->module && strcmp(e->module, "tags") == 0;
+}
+
+static int g_box = -1; // container being built (0..2), -1 = none
+
+// Give a child the container's color / font-weight / text-align, unless a rule
+// of the module itself ("*" does not count) sets that property.
+static void box_inherit(const Bar *bar, ModuleEntry *e, ModuleStyle *out) {
+  int k = g_box;
+  if (e->grp || e->is_tray || !e->st || !e->module ||
+      !(g_rt->box_fg[k] || g_rt->box_fw[k] || g_rt->box_ta[k]))
+    return;
+  const char *css = strncmp(e->module, "clock", 5) == 0       ? "clock"
+                    : strncmp(e->module, "battery#", 8) == 0 ? "battery"
+                                                             : e->module;
+  bool btn = entry_is_tag_button(e);
+  if (!btn && strcmp(css, "tags") == 0)
+    css = "overview";
+  bool hover = btn ? bar->hover_tag == e->tag
+                   : strcmp(e->module, bar->hover_module) == 0;
+  Style own = style_resolve_module_only(&g_style_sheet, css, NULL), s;
+  int n = 0;
+  while (n < 4 && e->hover_states[n])
+    n++;
+  s = style_resolve_classes(&g_style_sheet, css, e->hover_states, n, false);
+  own = style_overlay(&own, &s);
+  if (strcmp(e->module, "clock.date") == 0) {
+    s = style_resolve_module_only(&g_style_sheet, "clock", "date");
+    own = style_overlay(&own, &s);
+  }
+  if (btn) {
+    static const char *const names[5] = {"active", "occupied", "urgent",
+                                         "empty", "inactive"};
+    int i = (bar->urg & (1 << e->tag))     ? 2
+            : (bar->mtags & (1 << e->tag)) ? 0
+            : (bar->ctags & (1 << e->tag)) ? 1
+                                           : 3;
+    const char *cls = names[i];
+    s = style_resolve_classes(&g_style_sheet, css, &cls, 1, false);
+    own = style_overlay(&own, &s);
+    if (hover) {
+      s = style_resolve_classes(&g_style_sheet, css, &cls, 1, true);
+      own = style_overlay(&own, &s);
+    }
+  }
+  if (hover) {
+    s = style_resolve_state_only(&g_style_sheet, css, "hover");
+    own = style_overlay(&own, &s);
+    s = style_resolve_classes(&g_style_sheet, css, e->hover_states, n, true);
+    own = style_overlay(&own, &s);
+  }
+  const ModuleStyle *box = &g_rt->st_box[k];
+  *out = *e->st;
+  if (g_rt->box_fg[k] && !own.color_set && !own.vmatch[MV_COLOR])
+    out->fg = box->fg;
+  if (g_rt->box_fw[k] && !own.font_weight_set && !own.font_weight_match)
+    memcpy(out->font_weight, box->font_weight, sizeof(out->font_weight));
+  if (g_rt->box_ta[k] && !own.text_align_set && !own.vmatch[MV_ALIGN])
+    out->text_align = box->text_align;
+  e->st = out;
+}
+
 static int build_module_entries(Bar *bar, const int *order, int count,
                                 ModuleEntry *ents, int max,
                                 char (*texts)[256], char (*names)[96],
@@ -2538,6 +2610,11 @@ static int build_module_entries(Bar *bar, const int *order, int count,
         match_refresh(&hover_st);
         e->st = &hover_st;
       }
+    }
+    if (g_box >= 0) {
+      static ModuleStyle inh[3][MAX_MODULE_ENTRIES];
+      for (int j = first; j < n; j++)
+        box_inherit(bar, &ents[j], &inh[g_box][j]);
     }
     // CSS max-width: ellipsize the text so the module box (text + padding +
     // margins) fits. Uses a spare text slot, so shared strings stay intact.
@@ -2586,6 +2663,87 @@ static void fit_text_width(const char *text, char *out, size_t outsz,
   out[0] = '\0';
 }
 
+// (Re)size the tag group, then the container around the final module widths.
+static void box_fit(ModuleEntry *ents, int n) {
+  for (int i = 0; i < n; i++)
+    ents[i].cut = false;
+  for (int type = 1; type <= 3; type += 2)
+    for (int i = 0; i < n; i++) {
+      if (ents[i].grp != type)
+        continue;
+      int end = i + 1;
+      while (end < n && ents[end].grp != type + 1)
+        end++;
+      if (end == n)
+        continue;
+      const ModuleStyle *gs = ents[i].st;
+      // Container limit: modules that do not fit whole are cut, as are all
+      // after them. The tag group is one unit. -1 = explicit 0.
+      int limit = gs->width ? gs->width : gs->max_width;
+      uint32_t bw = 0;
+      bool full = false;
+      for (int j = i + 1; j < end;) {
+        int next = j + 1;
+        if (ents[j].grp == 1) {
+          while (next < end && ents[next - 1].grp != 2)
+            next++;
+        }
+        uint32_t uw = 0;
+        for (int k = j; k < next; k++)
+          uw += module_entry_width(&ents[k]);
+        if (type == 3 && limit && (full || (int)(bw + uw) > limit)) {
+          full = true;
+          for (int k = j; k < next; k++)
+            ents[k].cut = true;
+        } else {
+          bw += uw;
+        }
+        j = next;
+      }
+      ents[i].grp_bw = bw;
+      group_fit(&ents[i], &ents[end], gs);
+      // explicit 0, or nothing left in a box of no fixed width: no box
+      if (type == 3 && (limit < 0 || (!bw && gs->width <= 0)))
+        ents[i].cut = ents[end].cut = true;
+    }
+}
+
+// Remove the cut entries before layout.
+static int box_drop_cut(ModuleEntry *ents, int n) {
+  int m = 0;
+  for (int i = 0; i < n; i++)
+    if (!ents[i].cut)
+      ents[m++] = ents[i];
+  return m;
+}
+
+// build_module_entries() between the spacers of container `k`, if it has rules.
+static int build_box(Bar *bar, int k, const int *order, int count,
+                     ModuleEntry *ents, char (*texts)[256], char (*names)[96],
+                     int *text_n, int *name_n) {
+  if (!g_rt->box_on[k])
+    return build_module_entries(bar, order, count, ents, MAX_MODULE_ENTRIES,
+                                texts, names, text_n, name_n);
+  g_box = k;
+  int n = build_module_entries(bar, order, count, ents + 1,
+                               MAX_MODULE_ENTRIES - 2, texts, names, text_n,
+                               name_n);
+  g_box = -1;
+  uint32_t w = 0;
+  for (int i = 1; i <= n; i++)
+    w += module_entry_width(&ents[i]);
+  if (!w) { // nothing visible: no box
+    memmove(ents, ents + 1, sizeof(*ents) * (size_t)n);
+    return n;
+  }
+  ents[0] = (ModuleEntry){.text = "", .st = &g_rt->st_box[k],
+                          .module = box_ids[k], .tag = -1, .grp = 3};
+  ents[n + 1] = ents[0];
+  ents[n + 1].grp = 4;
+  box_fit(ents, n + 2);
+  return n + 2;
+}
+
 // width: match() is resolved after the entries are built, so the ellipsis
 // pass of append_module_entries never saw it: fit the text to the matched width.
 static void match_fit_text(ModuleEntry *ents, int n, char (*texts)[256],
@@ -2604,6 +2762,8 @@ static void match_fit_text(ModuleEntry *ents, int n, char (*texts)[256],
 }
 
 static uint32_t module_entry_width(const ModuleEntry *e) {
+  if (e->cut)
+    return 0;
   if (e->grp)
     return e->grp_w;
   if (e->is_tray)
@@ -2618,6 +2778,8 @@ static uint32_t module_entry_width(const ModuleEntry *e) {
 // Content width (what width / min-width match() copies): `width` if set, else
 // the text width raised to min-width. No padding, border or margins.
 static uint32_t module_entry_content(const ModuleEntry *e) {
+  if (e->cut)
+    return 0;
   if (e->grp)
     return e->grp_cw;
   if (e->is_tray)
@@ -2650,10 +2812,6 @@ typedef struct {
 static void match_fill_entry(WidthMatch *wm, ModuleEntry *e);
 static uint32_t match_width_of(WidthMatch *wm, int j, int kind);
 
-static inline bool entry_is_tag_button(const ModuleEntry *e) {
-  return e->tag >= 0 && e->module && strcmp(e->module, "tags") == 0;
-}
-
 // Fill in the dependent widths of a tag group: its buttons and itself, then
 // size the group around its buttons again. run[i] is the begin spacer.
 static void match_fill_group(WidthMatch *wm, ModuleEntry *run, int n, int i) {
@@ -2676,6 +2834,18 @@ static void match_fill_group(WidthMatch *wm, ModuleEntry *run, int n, int i) {
   beg->grp_bw = bw;
   group_fit(beg, end,
             beg->st->match_dim ? beg->st : &g_rt->st_workspaces);
+}
+
+// Same for a container; run[i] is its begin spacer.
+static void match_fill_box(WidthMatch *wm, ModuleEntry *run, int n, int i) {
+  for (int k = i + 1; k < n && run[k].grp != 4; k++) {
+    if (run[k].grp == 1)
+      match_fill_group(wm, run, n, k);
+    else if (!run[k].grp)
+      match_fill_entry(wm, &run[k]);
+  }
+  match_fill_entry(wm, &run[i]);
+  box_fit(run + i, n - i);
 }
 
 // In overview mode the tags are replaced by the overview label. Measure them
@@ -2731,7 +2901,11 @@ static uint32_t match_width_of(WidthMatch *wm, int j, int kind) {
         }
         continue;
       }
-      if (e->grp == 2 || !e->module)
+      if (e->grp == 3 && strcmp(e->module, id) == 0) {
+        match_fill_box(wm, wm->run[r], wm->n[r], i);
+        w = e->grp_cw;
+      }
+      if (e->grp >= 2 || !e->module)
         continue;
       bool btn = entry_is_tag_button(e);
       bool hit = btn ? (want_tags || want_ws)
@@ -2790,7 +2964,9 @@ static void match_resolve_widths(const Bar *bar, ModuleEntry *right, int rn,
       ModuleEntry *e = &wm.run[r][i];
       if (e->grp == 1)
         match_fill_group(&wm, wm.run[r], wm.n[r], i);
-      else
+      else if (e->grp == 3)
+        match_fill_box(&wm, wm.run[r], wm.n[r], i);
+      else if (!e->grp)
         match_fill_entry(&wm, e);
     }
 }
@@ -3351,10 +3527,8 @@ static void draw_bar(Bar *bar) {
   char right_texts[MAX_MODULE_ENTRIES][256];
   char right_names[MAX_MODULE_ENTRIES][96];
   int rtext_n = 0, rname_n = 0;
-  int right_n = build_module_entries(bar, g_cfg.right_order, g_cfg.right_count,
-                                     right_ents, MAX_MODULE_ENTRIES,
-                                     right_texts, right_names, &rtext_n,
-                                     &rname_n);
+  int right_n = build_box(bar, 2, g_cfg.right_order, g_cfg.right_count, right_ents,
+                right_texts, right_names, &rtext_n, &rname_n);
   animate_entries(bar, 'r', right_ents, right_n, right_frames, now);
 
   // --- Center modules (built first: their width decides how much space the
@@ -3364,9 +3538,8 @@ static void draw_bar(Bar *bar) {
   char center_names[MAX_MODULE_ENTRIES][96];
   int ctext_n = 0, cname_n = 0;
   int center_n =
-      build_module_entries(bar, g_cfg.center_order, g_cfg.center_count,
-                           center_ents, MAX_MODULE_ENTRIES, center_texts,
-                           center_names, &ctext_n, &cname_n);
+      build_box(bar, 1, g_cfg.center_order, g_cfg.center_count, center_ents,
+                center_texts, center_names, &ctext_n, &cname_n);
   animate_entries(bar, 'c', center_ents, center_n, center_frames, now);
 
   // --- Left modules (limited by center group or right group) ---
@@ -3374,10 +3547,8 @@ static void draw_bar(Bar *bar) {
   char scratch_texts[MAX_MODULE_ENTRIES][256];
   char scratch_names[MAX_MODULE_ENTRIES][96];
   int stext_n = 0, sname_n = 0;
-  int left_n = build_module_entries(bar, g_cfg.left_order, g_cfg.left_count,
-                                    scratch, MAX_MODULE_ENTRIES,
-                                    scratch_texts, scratch_names, &stext_n,
-                                    &sname_n);
+  int left_n = build_box(bar, 0, g_cfg.left_order, g_cfg.left_count, scratch,
+                scratch_texts, scratch_names, &stext_n, &sname_n);
   animate_entries(bar, 'l', scratch, left_n, left_frames, now);
   anim_frame_end(&bar->anim);
 
@@ -3388,7 +3559,13 @@ static void draw_bar(Bar *bar) {
     match_fit_text(right_ents, right_n, right_texts, &rtext_n);
     match_fit_text(center_ents, center_n, center_texts, &ctext_n);
     match_fit_text(scratch, left_n, scratch_texts, &stext_n);
+    box_fit(right_ents, right_n);
+    box_fit(center_ents, center_n);
+    box_fit(scratch, left_n);
   }
+  right_n = box_drop_cut(right_ents, right_n);
+  center_n = box_drop_cut(center_ents, center_n);
+  left_n = box_drop_cut(scratch, left_n);
 
   // Total right width (no separators between modules)
   uint32_t right_total_w = 0;
@@ -3602,19 +3779,23 @@ static void draw_bar(Bar *bar) {
 
   // Stretch each group's begin spacer over the whole group (backdrop).
   for (int i = 0; i < laid_n; i++) {
-    if (laid[i].e.grp != 1)
+    int type = laid[i].e.grp;
+    if (type != 1 && type != 3)
       continue;
-    for (int j = i + 1; j < laid_n; j++) {
-      if (laid[j].e.grp != 2)
-        continue;
-      const ModuleStyle *gs = laid[i].e.st;
-      EntryGeom *g = &laid[i].g;
-      uint32_t r = laid[j].g.end - (uint32_t)gs->margin_r;
-      g->x1 = g->x0 + (uint32_t)gs->margin_l;
-      g->x2 = r > g->x1 ? r : g->x1;
-      g->paint = g->x2;
-      break;
+    const ModuleStyle *gs = laid[i].e.st;
+    EntryGeom *g = &laid[i].g;
+    // The end spacer may have been clipped off: stop at the last entry laid.
+    uint32_t r = g->end;
+    for (int j = i + 1; j < laid_n && laid[j].e.grp != 3; j++) {
+      r = laid[j].g.end;
+      if (laid[j].e.grp == type + 1) {
+        r -= (uint32_t)gs->margin_r;
+        break;
+      }
     }
+    g->x1 = g->x0 + (uint32_t)gs->margin_l;
+    g->x2 = r > g->x1 ? r : g->x1;
+    g->paint = g->x2;
   }
 
   for (int i = 0; i < laid_n && next_n < BAR_MAX_SLOTS; i++) {
@@ -8650,6 +8831,49 @@ static void apply_css(ModuleStyle *ms, const char *module, const char *state) {
   apply_css_resolved(ms, style_resolve(&g_style_sheet, module, state));
 }
 
+// Store what a module inherits from its container in its base style, so that
+// match() on it sees the inherited color / font-weight / text-align.
+static void box_inherit_targets(ProfileRuntime *rt) {
+  static const char *const ids[] = {
+      [M_TAGS] = "tags",           [M_LAYOUT] = "layout",
+      [M_TITLE] = "title",         [M_TRAY] = "tray",
+      [M_CPU] = "cpu",             [M_MEM] = "mem",
+      [M_BRIGHTNESS] = "brightness", [M_WIREPLUMBER] = "wireplumber",
+      [M_CLOCK_TIME] = "clock",    [M_CLOCK_DATE] = "clock.date",
+      [M_KEYMODE] = "keymode",     [M_KBLAYOUT] = "keyboardlayout",
+      [M_NETWORK] = "network",     [M_HIDE_CLIENTS] = "hideclients",
+      [M_BATTERY] = "battery"};
+  const MangoConfig *c = &rt->profile->config;
+  const int *order[3] = {c->left_order, c->center_order, c->right_order};
+  const int count[3] = {c->left_count, c->center_count, c->right_count};
+  for (int k = 0; k < 3; k++)
+    for (int i = 0; i < count[k]; i++) {
+      int id = order[k][i];
+      char name[96] = "";
+      if (id >= M_CUSTOM && id < M_CUSTOM + MANGOBAR_MAX_CUSTOM)
+        snprintf(name, sizeof(name), "custom-%s",
+                 c->customs[id - M_CUSTOM].name);
+      else if (id >= M_BATTERY && id < M_BATTERY + MANGOBAR_MAX_BATTERIES)
+        snprintf(name, sizeof(name), "battery");
+      else if (id > M_NONE && id < M_BATTERY && ids[id])
+        snprintf(name, sizeof(name), "%s", ids[id]);
+      ModuleStyle *ms = match_target_style(rt, name);
+      if (!ms)
+        continue;
+      bool date = strcmp(name, "clock.date") == 0;
+      const char *css = date ? "clock" : name;
+      Style own = style_resolve_module_only(&g_style_sheet, css,
+                                            date ? "date" : NULL);
+      const ModuleStyle *box = &rt->st_box[k];
+      if (rt->box_fg[k] && !own.color_set && !own.vmatch[MV_COLOR])
+        ms->fg = box->fg;
+      if (rt->box_fw[k] && !own.font_weight_set && !own.font_weight_match)
+        memcpy(ms->font_weight, box->font_weight, sizeof(ms->font_weight));
+      if (rt->box_ta[k] && !own.text_align_set && !own.vmatch[MV_ALIGN])
+        ms->text_align = box->text_align;
+    }
+}
+
 static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile) {
   rt->profile = profile;
   ModuleStyle *all[] = {&rt->st_tags[0], &rt->st_tags[1], &rt->st_tags[2],
@@ -8659,7 +8883,8 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
                         &rt->st_keymode, &rt->st_keyboardlayout, &rt->st_network,
                         &rt->st_hide_clients, &rt->st_battery, &rt->st_overview,
                         &rt->st_separator, &rt->st_tray, &rt->st_bar, &rt->st_bar_sel,
-                        &rt->st_workspaces};
+                        &rt->st_workspaces, &rt->st_box[0], &rt->st_box[1],
+                        &rt->st_box[2]};
   for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
     all[i]->radius = profile->config.radius_default;
   for (int i = 0; i < MANGOBAR_MAX_CUSTOM; i++) {
@@ -8833,6 +9058,19 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     for (int i = 0; i < 4 && !rt->ws_group; i++)
       rt->ws_group = w->border_w[i] > 0;
   }
+  for (int k = 0; k < 3; k++) {
+    // Module-only: "*" defaults do not apply to containers.
+    Style bs = style_resolve_module_only(&g_style_sheet, box_ids[k], NULL);
+    apply_css_resolved(&rt->st_box[k], bs);
+    rt->st_box[k].keep_empty = true;
+    rt->box_fg[k] = bs.color_set || bs.vmatch[MV_COLOR];
+    rt->box_fw[k] = bs.font_weight_set || bs.font_weight_match;
+    rt->box_ta[k] = bs.text_align_set || bs.vmatch[MV_ALIGN];
+    for (int i = 0; i < g_style_sheet.rule_count; i++)
+      if (!g_style_sheet.rules[i].parent[0] &&
+          strcmp(g_style_sheet.rules[i].module, box_ids[k]) == 0)
+        rt->box_on[k] = true;
+  }
   apply_css(&rt->st_separator, "separator", NULL);
   apply_css(&rt->st_tray, "tray", NULL);
   apply_css(&rt->st_bar, "bar", NULL);
@@ -8854,6 +9092,10 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
       style_warn_once("match(#%s): unknown module, ignored", id);
   }
   if (g_style_sheet.match_count) {
+    for (int k = 0; k < 3; k++) // containers first: their values are inherited
+      if (rt->st_box[k].match_static)
+        match_resolve_static(rt, &rt->st_box[k], true, 0);
+    box_inherit_targets(rt);
     ModuleStyle *every[] = {
         &rt->st_tags[0], &rt->st_tags[1], &rt->st_tags[2], &rt->st_tags[3],
         &rt->st_tags[4], &rt->st_tags_base, &rt->st_layout, &rt->st_title,
@@ -8864,7 +9106,8 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
         &rt->st_network_wifi, &rt->st_network_ethernet,
         &rt->st_network_disconnected, &rt->st_hide_clients, &rt->st_battery,
         &rt->st_overview, &rt->st_separator, &rt->st_tray, &rt->st_bar,
-        &rt->st_bar_sel, &rt->st_workspaces};
+        &rt->st_bar_sel, &rt->st_workspaces, &rt->st_box[0], &rt->st_box[1],
+        &rt->st_box[2]};
     for (size_t i = 0; i < sizeof(every) / sizeof(every[0]); i++)
       if (every[i]->match_static)
         match_resolve_static(rt, every[i], true, 0);

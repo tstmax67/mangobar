@@ -21,6 +21,26 @@ description: Style mangobar modules using its supported CSS subset.
 | `font-family` / `font-size` | Font settings (global only) |
 | `font-weight` | Per module (`#layout { font-weight: bold }` leaves `#tags` alone). Set on `*` or `#bar` it is the default for every module; `#menu` and `#tooltip` have their own |
 
+## Containers: `#modules-left`, `#modules-center`, `#modules-right`
+
+```css
+#modules-left { background: #282828; color: #fabd2f; padding: 0 6px; border-radius: 10px; }
+```
+
+Each is a box around that section's modules (no box without rules or visible
+modules). Background, border, padding, margin, width, etc. apply to the box only
+and are drawn behind the modules. `color`, `font-weight` and `text-align` are
+also inherited: they override `*`, but not a module's own rules. `*` does not
+style containers. States / `:hover`, `font-family`, `font-size`, and `margin-top`
+are not supported on them.
+
+`width` / `max-width` limit the room for the modules.
+A module that does not fit whole is not drawn,
+nor are those after it (the tag group counts
+as one). `match()` on a module sees what it inherits.
+
+Containers can `match()` each other only, modules cannot `match()` a container.
+
 ## match(): copy a style from another module
 
 ```css
