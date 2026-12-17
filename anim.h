@@ -21,9 +21,10 @@ typedef struct {
   int pad_l, pad_r;
   int margin_l, margin_r;
   int radius; // -1=pill, >=0 explicit radius (0=square)
-  int min_width; // minimum module width
-  int max_width; // maximum module width, 0 = none
-  int width; // fixed outer width (border-box, incl. margins), 0 = auto
+  int min_width; // minimum content width (no padding / margins)
+  int outer_min; // minimum outer width (tag / layout buttons), not animated
+  int max_width; // maximum content width, 0 = none
+  int width; // fixed content width (no padding / margins), 0 = auto
   int text_align; // 0=default (tags/layout centered, others left) 1=left 2=center 3=right
   bool center; // center text (tag buttons)
   int border_w[4]; // top, right, bottom, left (px); 0 = none
@@ -33,6 +34,13 @@ typedef struct {
   AnimationSpec animation;
   char font_weight[24]; // "" = the bar's global weight
   bool keep_empty; // draw the box even when the text is empty
+  // match(#module) references (1 + index into the style sheet's match ids, 0 =
+  // none), see style.h. Never drawn: the bar copies the target's value in.
+  uint8_t width_match, min_width_match, pad_l_match, pad_r_match;
+  uint8_t font_weight_match;
+  uint8_t vmatch[MV_COUNT]; // color / background / border / ... (MV_*)
+  bool match_static; // padding, font-weight, colors, ... match(): init time
+  bool match_dim;    // width / min-width match(): resolved per layout pass
 } ModuleStyle;
 
 #define ANIM_MAX_SLOTS 64

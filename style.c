@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -721,6 +722,12 @@ static unsigned transition_props(const char *s) {
   return 0;
 }
 
+static void anim_defaults(AnimationSpec *a) {
+  memset(a, 0, sizeof(*a));
+  a->iterations = 1;
+  a->easing = (Easing){.25, .1, .25, 1, 0, false};
+}
+
 static void parse_transition(const char *val, TransitionList *list) {
   char buf[512];
   snprintf(buf, sizeof(buf), "%s", val);
@@ -817,6 +824,7 @@ static void border_put_w(Style *st, unsigned mask, int w) {
     if (mask & (1u << i)) {
       st->border_w[i] = w < 0 ? 0 : w;
       st->border_w_set |= (unsigned char)(1u << i);
+      st->vmatch[MV_BW + i] = 0; // a number replaces an earlier match()
     }
 }
 
@@ -825,6 +833,7 @@ static void border_put_c(Style *st, unsigned mask, uint32_t c) {
     if (mask & (1u << i)) {
       st->border_c[i] = c;
       st->border_c_set |= (unsigned char)(1u << i);
+      st->vmatch[MV_BC + i] = 0;
     }
   if (mask == 0xf) {
     st->border_color = c; // legacy: menu and tooltip read this
@@ -961,6 +970,225 @@ static bool apply_border_decl(const StyleSheet *ss, Style *st,
   return false; // border-radius etc.
 }
 
+void style_warn_once(const char *fmt, ...) {
+  static char seen[48][160];
+  static int n;
+  char msg[160];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  for (int i = 0; i < n; i++)
+    if (strcmp(seen[i], msg) == 0)
+      return;
+  if (n < (int)(sizeof(seen) / sizeof(seen[0])))
+    snprintf(seen[n++], sizeof(seen[0]), "%s", msg);
+  fprintf(stderr, "mangobar: %s\n", msg);
+}
+
+const char *style_match_id(const StyleSheet *ss, int m) {
+  return m >= 1 && m <= ss->match_count ? ss->match_ids[m - 1] : NULL;
+}
+
+// "match( #module )" -> "module"; false when `val` is not a match() call.
+// *ok is false for a malformed one (no / odd target).
+static bool parse_match_value(const char *val, char *id, size_t idsz,
+                              bool *ok) {
+  while (isspace((unsigned char)*val))
+    val++;
+  if (strncmp(val, "match", 5) != 0)
+    return false;
+  const char *p = val + 5;
+  while (isspace((unsigned char)*p))
+    p++;
+  if (*p != '(')
+    return false;
+  p++;
+  while (isspace((unsigned char)*p))
+    p++;
+  const char *e = strrchr(p, ')');
+  *ok = false;
+  if (!e || *p != '#')
+    return true;
+  for (const char *q = e + 1; *q; q++)
+    if (!isspace((unsigned char)*q))
+      return true; // junk after the closing parenthesis
+  p++;
+  while (e > p && isspace((unsigned char)e[-1]))
+    e--;
+  size_t n = (size_t)(e - p);
+  if (n == 0 || n >= idsz)
+    return true;
+  for (size_t i = 0; i < n; i++)
+    if (isspace((unsigned char)p[i]) || p[i] == '(' || p[i] == ')' ||
+        p[i] == ',')
+      return true;
+  memcpy(id, p, n);
+  id[n] = '\0';
+  *ok = true;
+  return true;
+}
+
+bool style_sets_numeric(const Style *s, int k) {
+  switch (k) {
+  case MV_BG:
+    return s->background_set || s->image_set;
+  case MV_BGCOLOR:
+    return s->background_set;
+  case MV_COLOR:
+    return s->color_set;
+  case MV_ALIGN:
+    return s->text_align_set;
+  case MV_RADIUS:
+    return s->radius_set;
+  case MV_MLEFT:
+    return s->margin_left_set;
+  case MV_MRIGHT:
+    return s->margin_right_set;
+  case MV_MAXW:
+    return s->max_width_set;
+  case MV_TRANS:
+    return s->transition_set;
+  case MV_ANIM:
+    return s->animation_set;
+  default:
+    return k >= MV_BC ? (s->border_c_set >> (k - MV_BC)) & 1
+                      : (s->border_w_set >> (k - MV_BW)) & 1;
+  }
+}
+
+static bool style_has_vmatch(const Style *s) {
+  for (int k = 0; k < MV_COUNT; k++)
+    if (s->vmatch[k])
+      return true;
+  return false;
+}
+
+// MV_* kinds of a border property (border, border-width, border-top-color,
+// ...) into out[]; returns the count, 0 when `prop` is not one (or border-style).
+static int border_match_kinds(const char *prop, int out[8]) {
+  if (strncmp(prop, "border", 6) != 0 || (prop[6] && prop[6] != '-'))
+    return 0;
+  const char *r = prop[6] ? prop + 7 : "";
+  unsigned mask = 0xf;
+  const char *dash = strchr(r, '-');
+  size_t sl = dash ? (size_t)(dash - r) : strlen(r);
+  unsigned sm = border_side_mask(r, sl);
+  const char *kind = r;
+  if (sm) {
+    mask = sm;
+    kind = dash ? dash + 1 : "";
+  }
+  bool w = !*kind || strcmp(kind, "width") == 0;
+  bool c = !*kind || strcmp(kind, "color") == 0;
+  if (!w && !c)
+    return 0;
+  int n = 0;
+  for (int i = 0; i < 4; i++)
+    if (mask & (1u << i)) {
+      if (w)
+        out[n++] = MV_BW + i;
+      if (c)
+        out[n++] = MV_BC + i;
+    }
+  return n;
+}
+
+static int match_intern(StyleSheet *ss, const char *id) {
+  for (int i = 0; i < ss->match_count; i++)
+    if (strcmp(ss->match_ids[i], id) == 0)
+      return i + 1;
+  if (ss->match_count >= MANGOBAR_MAX_MATCH_IDS) {
+    style_warn_once("match(#%s): too many different match() targets, ignored",
+                    id);
+    return 0;
+  }
+  snprintf(ss->match_ids[ss->match_count], sizeof(ss->match_ids[0]), "%s", id);
+  return ++ss->match_count;
+}
+
+// Handle `prop: match(#id)`. Returns true when the value was a match() call.
+static bool apply_match_decl(StyleSheet *ss, Style *st, const char *prop,
+                             const char *val) {
+  char id[48];
+  bool ok;
+  if (!parse_match_value(val, id, sizeof(id), &ok))
+    return false;
+  if (ok && (strcmp(id, "bar") == 0 || strcmp(id, "tooltip") == 0)) {
+    style_warn_once("match(#%s) is not supported: #bar and #tooltip cannot be "
+                    "match() targets (ignored)",
+                    id);
+    return true;
+  }
+  unsigned char *a = NULL, *b = NULL;
+  int vk[8], vn = 0;
+  if (strcmp(prop, "color") == 0)
+    vk[vn++] = MV_COLOR;
+  else if (strcmp(prop, "background") == 0)
+    vk[vn++] = MV_BG;
+  else if (strcmp(prop, "background-color") == 0)
+    vk[vn++] = MV_BGCOLOR;
+  else if (strcmp(prop, "text-align") == 0)
+    vk[vn++] = MV_ALIGN;
+  else if (strcmp(prop, "border-radius") == 0)
+    vk[vn++] = MV_RADIUS;
+  else if (strcmp(prop, "margin") == 0) {
+    vk[vn++] = MV_MLEFT;
+    vk[vn++] = MV_MRIGHT;
+  } else if (strcmp(prop, "margin-left") == 0)
+    vk[vn++] = MV_MLEFT;
+  else if (strcmp(prop, "margin-right") == 0)
+    vk[vn++] = MV_MRIGHT;
+  else if (strcmp(prop, "max-width") == 0)
+    vk[vn++] = MV_MAXW;
+  else if (strcmp(prop, "transition") == 0)
+    vk[vn++] = MV_TRANS;
+  else if (strcmp(prop, "animation") == 0)
+    vk[vn++] = MV_ANIM;
+  else
+    vn = border_match_kinds(prop, vk);
+  if (vn) {
+    if (!ok) {
+      style_warn_once("invalid match() value '%s' for '%s' (ignored)", val,
+                      prop);
+      return true;
+    }
+    int m = match_intern(ss, id);
+    if (m)
+      for (int i = 0; i < vn; i++)
+        st->vmatch[vk[i]] = (unsigned char)m;
+    return true;
+  }
+  if (strcmp(prop, "width") == 0)
+    a = &st->width_match;
+  else if (strcmp(prop, "min-width") == 0)
+    a = &st->min_width_match;
+  else if (strcmp(prop, "padding") == 0) {
+    a = &st->padding_left_match;
+    b = &st->padding_right_match;
+  } else if (strcmp(prop, "padding-left") == 0)
+    a = &st->padding_left_match;
+  else if (strcmp(prop, "padding-right") == 0)
+    a = &st->padding_right_match;
+  else if (strcmp(prop, "font-weight") == 0)
+    a = &st->font_weight_match;
+  if (!a) {
+    style_warn_once("match() is not supported for '%s' (ignored)", prop);
+    return true;
+  }
+  if (!ok) {
+    style_warn_once("invalid match() value '%s' for '%s' (ignored)", val, prop);
+    return true;
+  }
+  int m = match_intern(ss, id);
+  if (m) {
+    *a = (unsigned char)m;
+    if (b)
+      *b = (unsigned char)m;
+  }
+  return true;
+}
+
 // font-weight is per module. Only rules that target the whole bar (`*`,
 // `#bar`) also set the global weight (the default for every module); the
 // parser sets this before each declaration block.
@@ -970,6 +1198,30 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
                        const char *val) {
   uint32_t c;
   char color_buf[64];
+  if (apply_match_decl(ss, st, prop, val))
+    return;
+  // A plain value written after a match() replaces it (borders: border_put_*)
+  if (strcmp(prop, "color") == 0)
+    st->vmatch[MV_COLOR] = 0;
+  else if (strcmp(prop, "background") == 0 ||
+           strcmp(prop, "background-color") == 0)
+    st->vmatch[MV_BG] = st->vmatch[MV_BGCOLOR] = 0;
+  else if (strcmp(prop, "text-align") == 0)
+    st->vmatch[MV_ALIGN] = 0;
+  else if (strcmp(prop, "border-radius") == 0)
+    st->vmatch[MV_RADIUS] = 0;
+  else if (strcmp(prop, "margin") == 0)
+    st->vmatch[MV_MLEFT] = st->vmatch[MV_MRIGHT] = 0;
+  else if (strcmp(prop, "margin-left") == 0)
+    st->vmatch[MV_MLEFT] = 0;
+  else if (strcmp(prop, "margin-right") == 0)
+    st->vmatch[MV_MRIGHT] = 0;
+  else if (strcmp(prop, "max-width") == 0)
+    st->vmatch[MV_MAXW] = 0;
+  else if (strncmp(prop, "transition", 10) == 0)
+    st->vmatch[MV_TRANS] = 0;
+  else if (strncmp(prop, "animation", 9) == 0)
+    st->vmatch[MV_ANIM] = 0;
   if (apply_border_decl(ss, st, prop, val))
     return;
   if (strcmp(prop, "transition") == 0) {
@@ -978,6 +1230,7 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
   } else if (strcmp(prop, "animation") == 0) {
     parse_animation(val, &st->animation);
     st->animation_set = true;
+    st->anim_mask = AN_ALL;
   } else if (strcmp(prop, "color") == 0 &&
       resolve_color_value(ss, val, color_buf, sizeof(color_buf)) &&
       parse_hex_color(color_buf, &c)) {
@@ -986,13 +1239,18 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
   } else if (strncmp(prop, "animation-", 10) == 0) {
     AnimationSpec *an = &st->animation;
     if (!st->animation_set) {
-      memset(an, 0, sizeof(*an));
-      an->iterations = 1;
-      an->easing = (Easing){.25, .1, .25, 1, 0, false};
+      anim_defaults(an);
       st->animation_set = true;
     }
     const char *k = prop + 10;
     int ms;
+    st->anim_mask |= strcmp(k, "name") == 0              ? AN_NAME
+                     : strcmp(k, "duration") == 0        ? AN_DUR
+                     : strcmp(k, "delay") == 0           ? AN_DELAY
+                     : strcmp(k, "timing-function") == 0 ? AN_EASE
+                     : strcmp(k, "iteration-count") == 0 ? AN_ITER
+                     : strcmp(k, "direction") == 0       ? AN_DIR
+                                                         : 0;
     if (strcmp(k, "name") == 0)
       snprintf(an->name, sizeof(an->name), "%s",
                strcmp(val, "none") ? val : "");
@@ -1064,23 +1322,28 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
       w = 0;
     st->width = w;
     st->width_set = true;
+    st->width_match = 0;
   } else if (strcmp(prop, "max-width") == 0) {
     st->max_width = parse_int(val);
     st->max_width_set = true;
   } else if (strcmp(prop, "min-width") == 0) {
     st->min_width = parse_int(val);
     st->min_width_set = true;
+    st->min_width_match = 0;
   } else if (strcmp(prop, "padding") == 0) {
     int a, b;
     parse_int_pair(val, &a, &b);
     st->padding_left = st->padding_right = b;
     st->padding_left_set = st->padding_right_set = true;
+    st->padding_left_match = st->padding_right_match = 0;
   } else if (strcmp(prop, "padding-left") == 0) {
     st->padding_left = parse_int(val);
     st->padding_left_set = true;
+    st->padding_left_match = 0;
   } else if (strcmp(prop, "padding-right") == 0) {
     st->padding_right = parse_int(val);
     st->padding_right_set = true;
+    st->padding_right_match = 0;
   } else if (strcmp(prop, "margin") == 0) {
     int a, b;
     parse_int_pair(val, &a, &b);
@@ -1136,6 +1399,7 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
     if (val[0]) {
       snprintf(st->font_weight, sizeof(st->font_weight), "%s", val);
       st->font_weight_set = true;
+      st->font_weight_match = 0;
       if (s_font_weight_global) {
         strncpy(ss->font_weight, val, sizeof(ss->font_weight) - 1);
         ss->font_weight[sizeof(ss->font_weight) - 1] = '\0';
@@ -1524,6 +1788,23 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
         parse_selector(tok, r->module, sizeof(r->module), r->state,
                        sizeof(r->state));
       r->style = decl;
+      bool bar_tip = strcmp(r->module, "bar") == 0 ||
+                     strcmp(r->module, "tooltip") == 0;
+      if ((strcmp(r->module, "*") == 0 || bar_tip) &&
+          (decl.width_match || decl.min_width_match ||
+           decl.padding_left_match || decl.padding_right_match ||
+           decl.font_weight_match || style_has_vmatch(&decl))) {
+        // "*" also covers the target itself: there is nothing sensible to match
+        if (bar_tip)
+          style_warn_once("match() is not supported in '#%s' rules (ignored)",
+                          r->module);
+        else
+          style_warn_once("match() is not supported in '*' rules (ignored)");
+        r->style.width_match = r->style.min_width_match = 0;
+        r->style.padding_left_match = r->style.padding_right_match = 0;
+        r->style.font_weight_match = 0;
+        memset(r->style.vmatch, 0, sizeof(r->style.vmatch));
+      }
       if (strcmp(r->module, "tooltip") == 0) {
         if (r->parent[0]) {
           r->tip_font_size = tfs;
@@ -1561,6 +1842,153 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
   }
   ss->loaded = true;
   return 0;
+}
+
+// ---- match() loops ----
+// Styles that share a module's rules: the clock date and every battery#<name>
+// are styled by #clock / #battery, so for dependencies they are that module.
+static void match_canon(const char *id, char *out, size_t outsz) {
+  size_t n = strlen(id);
+  if (strcmp(id, "clock.date") == 0)
+    n = 5;
+  else if (strncmp(id, "battery#", 8) == 0)
+    n = 7;
+  if (n >= outsz)
+    n = outsz - 1;
+  memcpy(out, id, n);
+  out[n] = '\0';
+}
+
+enum { MK_WIDTH, MK_PADL, MK_PADR, MK_FWEIGHT, MK_V0, MK_COUNT = MK_V0 + MV_COUNT };
+
+// The match field of `kind`. width and min-width are two fields but one
+// dependency kind (the matched thing is the module's outer width): `sub`
+// picks one of them.
+static unsigned char *match_ref(Style *st, int kind, int sub) {
+  switch (kind) {
+  case MK_WIDTH:
+    return sub ? &st->min_width_match : &st->width_match;
+  case MK_PADL:
+    return &st->padding_left_match;
+  case MK_PADR:
+    return &st->padding_right_match;
+  case MK_FWEIGHT:
+    return &st->font_weight_match;
+  default:
+    return &st->vmatch[kind - MK_V0];
+  }
+}
+
+// Depth-first search for a cycle of kind `kind`; fills path[] / *plen.
+static bool match_dfs(unsigned adj[], unsigned char state[], int n, int u,
+                      int path[], int *plen) {
+  state[u] = 1;
+  path[(*plen)++] = u;
+  for (int v = 0; v < n; v++) {
+    if (!(adj[u] & (1u << v)))
+      continue;
+    if (state[v] == 1) { // back edge: the cycle is path[from v .. end]
+      int k = 0;
+      while (path[k] != v)
+        k++;
+      memmove(path, path + k, sizeof(int) * (size_t)(*plen - k));
+      *plen -= k;
+      return true;
+    }
+    if (state[v] == 0 && match_dfs(adj, state, n, v, path, plen))
+      return true;
+  }
+  (*plen)--;
+  state[u] = 2;
+  return false;
+}
+
+// Drop every match() that is part of a reference loop (each distinct loop is
+// reported once), then note whether a width match is left.
+static void match_check_loops(StyleSheet *ss) {
+  int n = ss->match_count;
+  if (!n) {
+    ss->match_width = false;
+    return;
+  }
+  char canon[MANGOBAR_MAX_MATCH_IDS + 1][48];
+  for (int i = 0; i < n; i++)
+    match_canon(ss->match_ids[i], canon[i], sizeof(canon[i]));
+  // The tag group is as wide as its buttons: #workspaces depends on #tags
+  int ws = -1, tg = -1;
+  for (int i = 0; i < n; i++) {
+    if (strcmp(canon[i], "workspaces") == 0)
+      ws = i;
+    if (strcmp(canon[i], "tags") == 0)
+      tg = i;
+  }
+  if (ws >= 0 && tg < 0) {
+    snprintf(canon[n], sizeof(canon[n]), "tags");
+    tg = n++;
+  }
+  for (int kind = 0; kind < MK_COUNT; kind++) {
+    for (;;) {
+      unsigned adj[MANGOBAR_MAX_MATCH_IDS + 1] = {0};
+      if (kind == MK_WIDTH && ws >= 0)
+        adj[ws] |= 1u << tg;
+      for (int i = 0; i < ss->rule_count; i++) {
+        StyleRule *r = &ss->rules[i];
+        if (r->parent[0])
+          continue;
+        int src = -1;
+        for (int k = 0; k < n && src < 0; k++)
+          if (strcmp(r->module, canon[k]) == 0)
+            src = k;
+        if (src < 0)
+          continue;
+        for (int sub = 0; sub < (kind == MK_WIDTH ? 2 : 1); sub++) {
+          int m = *match_ref(&r->style, kind, sub);
+          if (m) {
+            for (int k = 0; k < n; k++)
+              if (strcmp(canon[m - 1], canon[k]) == 0)
+                adj[src] |= 1u << k;
+          }
+        }
+      }
+      unsigned char state[MANGOBAR_MAX_MATCH_IDS + 1] = {0};
+      int path[MANGOBAR_MAX_MATCH_IDS + 2], plen = 0;
+      bool found = false;
+      for (int u = 0; u < n && !found; u++)
+        if (state[u] == 0)
+          found = match_dfs(adj, state, n, u, path, &plen);
+      if (!found)
+        break;
+      char msg[160];
+      int o = snprintf(msg, sizeof(msg), "match() loop:");
+      for (int k = 0; k <= plen && o > 0 && (size_t)o < sizeof(msg); k++)
+        o += snprintf(msg + o, sizeof(msg) - (size_t)o, " #%s%s",
+                      canon[path[k % plen]], k < plen ? " ->" : "");
+      style_warn_once("%s ignored", msg);
+      // Clear the edges of the cycle (path[k] -> path[k + 1])
+      for (int k = 0; k < plen; k++) {
+        const char *from = canon[path[k]], *to = canon[path[(k + 1) % plen]];
+        for (int i = 0; i < ss->rule_count; i++) {
+          StyleRule *r = &ss->rules[i];
+          if (r->parent[0] || strcmp(r->module, from) != 0)
+            continue;
+          for (int sub = 0; sub < (kind == MK_WIDTH ? 2 : 1); sub++) {
+            int m = *match_ref(&r->style, kind, sub);
+            char t[48];
+            if (m) {
+              match_canon(ss->match_ids[m - 1], t, sizeof(t));
+              if (strcmp(t, to) == 0)
+                *match_ref(&r->style, kind, sub) = 0;
+            }
+          }
+        }
+      }
+    }
+  }
+  ss->match_width = false;
+  for (int i = 0; i < ss->rule_count; i++)
+    if (!ss->rules[i].parent[0] &&
+        (ss->rules[i].style.width_match || ss->rules[i].style.min_width_match))
+      ss->match_width = true;
 }
 
 static char g_loaded_files[MANGOBAR_MAX_LOADED_FILES][PATH_MAX];
@@ -1622,13 +2050,17 @@ static int style_load_recursive(StyleSheet *ss, const char *path,
 
 int style_sheet_parse(StyleSheet *ss, const char *buf) {
   char stack[MANGOBAR_MAX_IMPORT_DEPTH][PATH_MAX];
-  return style_parse_internal(ss, buf, NULL, stack, 0);
+  int ret = style_parse_internal(ss, buf, NULL, stack, 0);
+  match_check_loops(ss);
+  return ret;
 }
 
 int style_sheet_load(StyleSheet *ss, const char *path) {
   g_loaded_file_count = 0;
   char stack[MANGOBAR_MAX_IMPORT_DEPTH][PATH_MAX];
-  return style_load_recursive(ss, path, stack, 0);
+  int ret = style_load_recursive(ss, path, stack, 0);
+  match_check_loops(ss);
+  return ret;
 }
 
 uint32_t style_over(uint32_t top, uint32_t bottom) {
@@ -1698,14 +2130,45 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->text_align = s->text_align;
   if (s->transition_set)
     dst->transition = s->transition;
-  if (s->animation_set)
-    dst->animation = s->animation;
+  if (s->animation_set) {
+    if (!dst->animation_set)
+      anim_defaults(&dst->animation);
+    AnimationSpec *d = &dst->animation;
+    const AnimationSpec *a = &s->animation;
+    if (s->anim_mask & AN_NAME)
+      memcpy(d->name, a->name, sizeof(d->name));
+    if (s->anim_mask & AN_DUR)
+      d->duration_ms = a->duration_ms;
+    if (s->anim_mask & AN_DELAY)
+      d->delay_ms = a->delay_ms;
+    if (s->anim_mask & AN_ITER)
+      d->iterations = a->iterations;
+    if (s->anim_mask & AN_DIR)
+      d->direction = a->direction;
+    if (s->anim_mask & AN_EASE)
+      d->easing = a->easing;
+    dst->anim_mask |= s->anim_mask;
+  }
   dst->transition_set |= s->transition_set;
   dst->animation_set |= s->animation_set;
   if (s->font_weight_set) {
     memcpy(dst->font_weight, s->font_weight, sizeof(dst->font_weight));
     dst->font_weight_set = true;
   }
+  // A number clears an earlier match(), a match wins over an earlier number
+  if (s->width_set || s->width_match)
+    dst->width_match = s->width_match;
+  if (s->min_width_set || s->min_width_match)
+    dst->min_width_match = s->min_width_match;
+  if (s->padding_left_set || s->padding_left_match)
+    dst->padding_left_match = s->padding_left_match;
+  if (s->padding_right_set || s->padding_right_match)
+    dst->padding_right_match = s->padding_right_match;
+  if (s->font_weight_set || s->font_weight_match)
+    dst->font_weight_match = s->font_weight_match;
+  for (int k = 0; k < MV_COUNT; k++)
+    if (style_sets_numeric(s, k) || s->vmatch[k])
+      dst->vmatch[k] = s->vmatch[k];
   dst->color_set |= s->color_set;
   dst->background_set |= s->background_set;
   dst->border_color_set |= s->border_color_set;
@@ -1759,10 +2222,25 @@ void style_mask(Style *dst, const Style *by) {
     dst->text_align_set = false;
   if (by->transition_set)
     dst->transition_set = false;
-  if (by->animation_set)
-    dst->animation_set = false;
+  if (by->animation_set) {
+    dst->anim_mask &= (unsigned char)~by->anim_mask;
+    dst->animation_set = dst->anim_mask != 0;
+  }
   if (by->font_weight_set)
     dst->font_weight_set = false;
+  if (by->width_set || by->width_match)
+    dst->width_match = 0;
+  if (by->min_width_set || by->min_width_match)
+    dst->min_width_match = 0;
+  if (by->padding_left_set || by->padding_left_match)
+    dst->padding_left_match = 0;
+  if (by->padding_right_set || by->padding_right_match)
+    dst->padding_right_match = 0;
+  if (by->font_weight_set || by->font_weight_match)
+    dst->font_weight_match = 0;
+  for (int k = 0; k < MV_COUNT; k++)
+    if (style_sets_numeric(by, k) || by->vmatch[k])
+      dst->vmatch[k] = 0;
   dst->border_w_set &= (unsigned char)~by->border_w_set;
   dst->border_c_set &= (unsigned char)~by->border_c_set;
 }

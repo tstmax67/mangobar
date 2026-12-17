@@ -21,6 +21,70 @@ description: Style mangobar modules using its supported CSS subset.
 | `font-family` / `font-size` | Font settings (global only) |
 | `font-weight` | Per module (`#layout { font-weight: bold }` leaves `#tags` alone). Set on `*` or `#bar` it is the default for every module; `#menu` and `#tooltip` have their own |
 
+## match(): copy a style from another module
+
+```css
+#overview { width: match(#workspaces); padding: match(#tags); }
+```
+
+`match(#module)` makes a property take the value of the same property of
+another module. Supported: `width`, `min-width`, `padding` (`padding-left`,
+`padding-right`), `font-weight`, `color`, `background`, `background-color`,
+`text-align`, `border-radius`, `margin` (`margin-left`, `margin-right`),
+`max-width`, `transition`, `animation`, and the border properties (`border`,
+`border-width`, `border-color` and the per-side `border-top`,
+`border-left-width`, `border-bottom-color`, ...). Any other property is ignored with a warning.
+`font-size` and `font-family` are global only, so there is no per-module value to copy,
+`margin-top` is not supported because modules
+have no top margin. The target can be any module id: `#cpu`, `#mem`, `#network`,
+`#clock`, `#clock.date`, `#workspaces`, `#tags`, `#overview`, `#battery`,
+`#battery#<name>`, `#custom-<name>`, ... It works in state and `:hover` rules
+too (`#overview:hover { min-width: match(#cpu); }`), and a number written after a `match()` replaces
+it (the last declaration wins)
+Not allowed in `*`, `#bar` or `#tooltip` rules, and `#bar` / `#tooltip` cannot be
+targets (ignored with a warning).
+
+| Property | Value taken |
+| --- | --- |
+| `width`, `min-width` | The target's **outer width in the current layout** (text + padding + margins, or its fixed `width` / `min-width`), measured on every redraw, so it follows the text. For `width`, the module's own border is subtracted, because `width` does not count it |
+| `padding`, `font-weight` | The target's resolved value, copied once when the style is loaded. State rules of the target are not followed |
+| `margin`, `max-width`, `transition`, `animation` | Same: the target's resolved value. `animation` takes the whole animation (name, duration, ...); a later `animation-*` property replaces the match |
+| `color`, `border-radius`, `border-*` | Same: the target's resolved value (borders side by side: `border-left: match(#x)` takes the left width and color of `#x`; an unset border color stays "text color") |
+| `background` | The whole background of the target: color and gradient |
+| `background-color` | Only the color layer of the target's background (under the module's own gradient, if any). With both, the color is applied after the whole background |
+| `text-align` | The target's alignment as drawn, so a target without `text-align` gives `center` for `#tags` / `#layout` / `#overview` and `left` for the others |
+
+What the target's width is:
+
+- **Single module:** the width of its entry. With several instances
+  (`battery#BAT0` / `battery#BAT1` under `#battery`, two clocks) the widest.
+- **`#workspaces`:** the whole tag group: group margin + padding + all visible
+  tag buttons + any extra from its own `width` / `min-width`. Without
+  `#workspaces` rules there is no group box, and it is just the row of buttons.
+- **`#tags`:** the widest visible tag button. Its padding and
+  font-weight come from the plain `#tags` rule (not a state).
+- **`#overview`:** the overview label.
+- **Hidden or empty target: 0** (the module is not shown, its text is empty,
+  it is not in the bar).
+  The one exception is the tag group while the overview is shown: `#workspaces`
+  and `#tags` are measured as if the tags were shown, so
+  `#overview { min-width: match(#workspaces) }` gives the label the width of
+  the group it replaces instead of always 0.
+- `#title` is measured at its natural width, before it is squeezed to fit.
+- `#tags` and `#layout` keep their bar-height minimum under `min-width: match()`.
+- `width: match()` fixes the box width like a plain `width`: longer text is
+  cut with `...`.
+
+Targets that match something themselves are resolved first (chains work).
+
+Loops are ignored: if modules match each other (`#a` -> `#b` -> `#a`, longer
+cycles, `#a` matching itself, or `#tags` matching `#workspaces`, which is
+sized from its tags), the `match()` values in the loop are dropped, so the
+properties keep their other value, and one warning is printed to stderr, e.g.
+`mangobar: match() loop: #a -> #b -> #a ignored`. Loops are looked for in the
+whole style sheet, whatever state a rule is for. An unknown target is ignored
+with one warning too. A warning is printed once, not on every redraw.
+
 ## Transitions and animations
 
 ```css

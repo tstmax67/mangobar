@@ -218,6 +218,32 @@ static void pixman_color_to_doubles(const pixman_color_t *c, double *r,
   *a = c->alpha / 65535.0;
 }
 
+// The background layers: `base_bg` (plain color, 0xRRGGBBAA) under an
+// optional gradient image (img_start .. img_end); bg / gradient_end are the
+// composed result.
+static uint32_t pixman_to_rgba(const pixman_color_t *c) {
+  double r, g, b, a;
+  pixman_color_to_doubles(c, &r, &g, &b, &a);
+  return (uint32_t)(r * 255 + .5) << 24 | (uint32_t)(g * 255 + .5) << 16 |
+         (uint32_t)(b * 255 + .5) << 8 | (uint32_t)(a * 255 + .5);
+}
+
+// Without a gradient, bg is the plain color (may be a built-in default).
+static void bg_ensure_base(ModuleStyle *ms) {
+  if (!ms->has_img)
+    ms->base_bg = pixman_to_rgba(&ms->bg);
+}
+
+static void bg_recompose(ModuleStyle *ms) {
+  ms->bg_gradient = ms->has_img;
+  hex_to_pixman(ms->has_img ? style_over(ms->img_start, ms->base_bg)
+                            : ms->base_bg,
+                &ms->bg);
+  hex_to_pixman(ms->has_img ? style_over(ms->img_end, ms->base_bg)
+                            : ms->base_bg,
+                &ms->gradient_end);
+}
+
 static void cairo_rounded_rect(cairo_t *cr, double x, double y, double w,
                                double h, double r) {
   if (r > h / 2)
@@ -366,6 +392,9 @@ typedef struct {
   ModuleStyle st_custom[MANGOBAR_MAX_CUSTOM];
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
   ModuleStyle st_workspaces; // whole tag group (#workspaces)
+  ModuleStyle st_tags_base;  // plain #tags rule: what match(#tags) refers to
+  // match(#id) targets, by StyleSheet.match_ids index; NULL = unknown module
+  ModuleStyle *match_tgt[MANGOBAR_MAX_MATCH_IDS];
   bool ws_group;             // #workspaces has rules: draw the group box
   int bar_top;
   uint32_t bar_h;
@@ -380,6 +409,142 @@ static cairo_t *bar_bg_cr; // cairo context for module backgrounds
 static ProfileRuntime *g_rt; // profile runtime for the bar being drawn
 static MangoConfigSet g_config_set;
 static ProfileRuntime *g_runtimes; // one per profile, indexed by pointer diff
+
+// ---------- match(#module) ----------
+// Style of the module a match(#id) refers to; the one place that maps a CSS
+// id to its ModuleStyle. #tags is its plain rule (not one tag state), and
+// every battery#<name> shares #battery. NULL for an unknown module.
+static ModuleStyle *match_target_style(ProfileRuntime *rt, const char *id) {
+  static const struct {
+    const char *id;
+    size_t off;
+  } tbl[] = {
+      {"tags", offsetof(ProfileRuntime, st_tags_base)},
+      {"workspaces", offsetof(ProfileRuntime, st_workspaces)},
+      {"overview", offsetof(ProfileRuntime, st_overview)},
+      {"layout", offsetof(ProfileRuntime, st_layout)},
+      {"title", offsetof(ProfileRuntime, st_title)},
+      {"clock", offsetof(ProfileRuntime, st_clock)},
+      {"clock.date", offsetof(ProfileRuntime, st_clock_date)},
+      {"cpu", offsetof(ProfileRuntime, st_cpu)},
+      {"mem", offsetof(ProfileRuntime, st_mem)},
+      {"brightness", offsetof(ProfileRuntime, st_brightness)},
+      {"wireplumber", offsetof(ProfileRuntime, st_wireplumber)},
+      {"keymode", offsetof(ProfileRuntime, st_keymode)},
+      {"keyboardlayout", offsetof(ProfileRuntime, st_keyboardlayout)},
+      {"network", offsetof(ProfileRuntime, st_network)},
+      {"hideclients", offsetof(ProfileRuntime, st_hide_clients)},
+      {"battery", offsetof(ProfileRuntime, st_battery)},
+      {"tray", offsetof(ProfileRuntime, st_tray)},
+      {"separator", offsetof(ProfileRuntime, st_separator)},
+  };
+  for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++)
+    if (strcmp(id, tbl[i].id) == 0)
+      return (ModuleStyle *)((char *)rt + tbl[i].off);
+  if (strncmp(id, "battery#", 8) == 0)
+    return &rt->st_battery;
+  if (strncmp(id, "custom-", 7) == 0 && rt->profile)
+    for (int i = 0; i < rt->profile->config.custom_count; i++)
+      if (strcmp(id + 7, rt->profile->config.customs[i].name) == 0)
+        return &rt->st_custom[i];
+  return NULL;
+}
+
+// Copy the padding / font-weight a style matches from its targets.
+// `deep` first resolves targets that match something themselves (init time,
+// dependency order; loops were removed by the CSS parser). At draw time the
+// targets are already resolved, so state / hover overlays pass deep = false.
+static void match_resolve_static(const ProfileRuntime *rt, ModuleStyle *ms,
+                                 bool deep, int depth) {
+  const uint8_t ref[3] = {ms->pad_l_match, ms->pad_r_match,
+                          ms->font_weight_match};
+  for (int k = 0; k < 3; k++) {
+    if (!ref[k])
+      continue;
+    ModuleStyle *t = rt->match_tgt[ref[k] - 1];
+    if (!t || t == ms)
+      continue;
+    if (deep && t->match_static && depth < MANGOBAR_MAX_MATCH_IDS)
+      match_resolve_static(rt, t, true, depth + 1);
+    switch (k) {
+    case 0:
+      ms->pad_l = t->pad_l;
+      break;
+    case 1:
+      ms->pad_r = t->pad_r;
+      break;
+    default:
+      memcpy(ms->font_weight, t->font_weight, sizeof(ms->font_weight));
+    }
+  }
+  for (int k = 0; k < MV_COUNT; k++) { // colors, background, borders, ...
+    if (!ms->vmatch[k])
+      continue;
+    ModuleStyle *t = rt->match_tgt[ms->vmatch[k] - 1];
+    if (!t || t == ms)
+      continue;
+    if (deep && t->match_static && depth < MANGOBAR_MAX_MATCH_IDS)
+      match_resolve_static(rt, t, true, depth + 1);
+    switch (k) {
+    case MV_BG:
+    case MV_BGCOLOR:
+      // The color layer of the target as drawn (its base_bg is only kept up
+      // to date when a rule sets a gradient)
+      ms->base_bg = t->has_img ? t->base_bg : pixman_to_rgba(&t->bg);
+      if (k == MV_BG) {
+        ms->has_img = t->has_img;
+        ms->img_start = t->img_start;
+        ms->img_end = t->img_end;
+        ms->gradient_dir = t->gradient_dir;
+        ms->grad_in1 = t->grad_in1;
+        ms->grad_in2 = t->grad_in2;
+      }
+      bg_recompose(ms);
+      break;
+    case MV_COLOR:
+      ms->fg = t->fg;
+      break;
+    case MV_ALIGN: // an unset align is centered for tags / layout, else left
+      ms->text_align = t->text_align ? t->text_align : t->center ? 2 : 1;
+      break;
+    case MV_RADIUS:
+      ms->radius = t->radius;
+      break;
+    case MV_MLEFT:
+      ms->margin_l = t->margin_l;
+      break;
+    case MV_MRIGHT:
+      ms->margin_r = t->margin_r;
+      break;
+    case MV_MAXW:
+      ms->max_width = t->max_width;
+      break;
+    case MV_TRANS:
+      ms->transition = t->transition;
+      break;
+    case MV_ANIM:
+      ms->animation = t->animation;
+      break;
+    default:
+      if (k >= MV_BC) {
+        int i = k - MV_BC;
+        ms->border_c[i] = t->border_c[i];
+        if (t->border_c_set & (1u << i))
+          ms->border_c_set |= (unsigned char)(1u << i);
+        else
+          ms->border_c_set &= (unsigned char)~(1u << i);
+      } else {
+        ms->border_w[k - MV_BW] = t->border_w[k - MV_BW];
+      }
+    }
+  }
+}
+
+// Draw-time overlays (state / hover rules) can bring a match() in.
+static inline void match_refresh(ModuleStyle *ms) {
+  if (ms->match_static)
+    match_resolve_static(g_rt, ms, false, 0);
+}
 
 // ---------- Format helpers ----------
 
@@ -1561,10 +1726,18 @@ static inline int module_inset_l(const ModuleStyle *st) {
 static inline int module_inset_r(const ModuleStyle *st) {
   return st->pad_r + module_border_r(st);
 }
-// Outer box (margins included) for a fixed width, 0 when `width` is unset.
-static inline int module_fixed_outer(const ModuleStyle *st) {
-  return st->width > 0 ? st->width + module_border_l(st) + module_border_r(st)
-                       : 0;
+// width / min-width / max-width only describe the content: `width` when set,
+// else the text width raised to min-width. Padding, border and margins are
+// added around it (outer_min is the bar-height floor of tag / layout buttons).
+static inline int module_content_w(const ModuleStyle *st, uint32_t tw) {
+  if (st->width > 0)
+    return st->width;
+  return (int)tw < st->min_width ? st->min_width : (int)tw;
+}
+static inline uint32_t module_outer_w(const ModuleStyle *st, int cw) {
+  int w = cw + module_inset_l(st) + module_inset_r(st) + st->margin_l +
+          st->margin_r;
+  return (uint32_t)(w < st->outer_min ? st->outer_min : w);
 }
 
 static EntryGeom layout_module(Bar *bar, const char *module, int tag,
@@ -1575,17 +1748,9 @@ static EntryGeom layout_module(Bar *bar, const char *module, int tag,
     return g;
   int32_t mn = 0, mx = 0;
   uint32_t tw = text_metrics_w(st->font_weight, text, &mn, &mx);
-  uint32_t body = tw + st->pad_l + st->pad_r;
-  uint32_t mw = body + st->margin_l + st->margin_r;
-  if (st->width > 0) {
-    // Fixed width: `width` (margins included) plus the border on each side.
-    mw = (uint32_t)module_fixed_outer(st);
-    int inner = (int)mw - st->margin_l - st->margin_r;
-    body = inner > 0 ? (uint32_t)inner : 0;
-  } else if ((int)mw < st->min_width) {
-    mw = (uint32_t)st->min_width;
-    body = mw - st->margin_l - st->margin_r;
-  }
+  uint32_t mw = module_outer_w(st, module_content_w(st, tw));
+  int inner = (int)mw - st->margin_l - st->margin_r;
+  uint32_t body = inner > 0 ? (uint32_t)inner : 0;
   g.x0 = x;
   g.x1 = x + st->margin_l;
   g.x2 = g.x1 + body;
@@ -1818,6 +1983,8 @@ typedef struct {
   uint32_t width;
   uint8_t grp;     // 1 = tag group begin, 2 = tag group end (spacers)
   uint32_t grp_w;  // advance width of a group spacer
+  uint32_t grp_bw; // begin spacer: total width of the tag buttons
+  uint32_t grp_cw; // begin spacer: content width of the group
   int tray_icon_size;
   // State names that apply to this entry (e.g. "disconnected"), so that
   // "#module.state:hover" rules can be overlaid while it is hovered.
@@ -1876,6 +2043,96 @@ static EntryGeom layout_group_entry(const ModuleEntry *e, uint32_t x) {
 }
 
 static uint32_t module_entry_width(const ModuleEntry *e);
+
+// Size the tag group around its buttons: group margin + padding on each side,
+// plus whatever a fixed width / min-width asks for on top (split evenly into
+// the two spacers). The begin spacer's `width` ends up as the group's total
+// outer width.
+static void group_fit(ModuleEntry *beg, ModuleEntry *end,
+                      const ModuleStyle *gs) {
+  uint32_t lead = (uint32_t)(gs->margin_l + module_inset_l(gs));
+  uint32_t trail = (uint32_t)(gs->margin_r + module_inset_r(gs));
+  uint32_t bw = beg->grp_bw, total = lead + bw + trail;
+  uint32_t cw = gs->width > 0 ? (uint32_t)gs->width : bw;
+  if ((int)cw < gs->min_width)
+    cw = (uint32_t)gs->min_width;
+  uint32_t extra = cw > bw ? cw - bw : 0;
+  beg->grp_cw = bw + extra;
+  beg->grp_w = lead + extra / 2;
+  beg->width = total + extra; // part of the raster cache key
+  end->grp_w = trail + extra - extra / 2;
+}
+
+// The tag buttons (inside the group spacers when #workspaces has rules).
+// Returns the number of entries added to `ents`.
+static int append_tag_entries(const Bar *bar, ModuleEntry *ents, int max) {
+  int n = 0;
+  bool grp = g_rt->ws_group && max - n >= 3;
+  int first = n;
+  if (grp)
+    ents[n++] = (ModuleEntry){.text = "", .st = &g_rt->st_workspaces,
+                              .module = "workspaces", .tag = -1, .grp = 1};
+  int lim = grp ? max - 1 : max;
+  for (int i = 0; i < bar->tag_count && n < lim; i++) {
+    if (g_cfg.only_occupied && !(bar->ctags & (1 << i)) &&
+        !(bar->atags & (1 << i)) && !(g_cfg.pinned_tags & (1 << i)))
+      continue;
+    ModuleStyle *st;
+    int si; // index into st_tags / st_tag_state_hover_css
+    if (bar->urg & (1 << i))
+      si = 2;
+    else if (bar->mtags & (1 << i))
+      si = 0;
+    else if (bar->ctags & (1 << i))
+      si = 1;
+    else
+      si = 3;
+    st = &g_rt->st_tags[si];
+    if (bar->hover_tag == i) {
+      g_rt->st_tags_hover_scratch = *st;
+      // Order: state:hover > #tags:hover > state > #tags
+      Style hs = g_rt->st_tag_hover_css;
+      apply_css_resolved(&g_rt->st_tags_hover_scratch, hs);
+      // "#tags.active:hover" etc. refine the plain "#tags:hover"
+      apply_css_resolved(&g_rt->st_tags_hover_scratch,
+                         g_rt->st_tag_state_hover_css[si]);
+      match_refresh(&g_rt->st_tags_hover_scratch);
+      st = &g_rt->st_tags_hover_scratch;
+    }
+    ents[n++] = (ModuleEntry){.text = g_cfg.tag_names[i], .st = st,
+                              .module = "tags", .tag = i};
+  }
+  if (grp) {
+    if (n == first + 1) {
+      n = first; // no visible tags: no group box
+    } else {
+      // Tag margins only separate tags: no outer margin on the first
+      // (left) and last (right) button; #workspaces padding does that.
+      static ModuleStyle edge[2];
+      ModuleEntry *fe = &ents[first + 1], *le = &ents[n - 1];
+      edge[0] = *fe->st;
+      edge[0].margin_l = 0;
+      if (fe == le) {
+        edge[0].margin_r = 0;
+      } else {
+        edge[1] = *le->st;
+        edge[1].margin_r = 0;
+        le->st = &edge[1];
+      }
+      fe->st = &edge[0];
+      uint32_t bw = 0;
+      for (int k = first + 1; k < n; k++)
+        bw += module_entry_width(&ents[k]);
+      ents[first].grp_bw = bw;
+      ents[n] = (ModuleEntry){.text = "", .st = &g_rt->st_workspaces,
+                              .module = "workspaces", .tag = -1,
+                              .grp = 2};
+      group_fit(&ents[first], &ents[n], &g_rt->st_workspaces);
+      n++;
+    }
+  }
+  return n;
+}
 
 // Fill entries for one module id; returns the number of entries added.
 static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
@@ -1946,78 +2203,7 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                                   .st = &g_rt->st_overview, .module = "tags",
                                   .tag = -1};
     } else {
-      bool grp = g_rt->ws_group && max - n >= 3;
-      int first = n;
-      if (grp)
-        ents[n++] = (ModuleEntry){.text = "", .st = &g_rt->st_workspaces,
-                                  .module = "workspaces", .tag = -1, .grp = 1};
-      int lim = grp ? max - 1 : max;
-      for (int i = 0; i < bar->tag_count && n < lim; i++) {
-        if (g_cfg.only_occupied && !(bar->ctags & (1 << i)) &&
-            !(bar->atags & (1 << i)) && !(g_cfg.pinned_tags & (1 << i)))
-          continue;
-        ModuleStyle *st;
-        int si; // index into st_tags / st_tag_state_hover_css
-        if (bar->urg & (1 << i))
-          si = 2;
-        else if (bar->mtags & (1 << i))
-          si = 0;
-        else if (bar->ctags & (1 << i))
-          si = 1;
-        else
-          si = 3;
-        st = &g_rt->st_tags[si];
-        if (bar->hover_tag == i) {
-          g_rt->st_tags_hover_scratch = *st;
-          // Order: state:hover > #tags:hover > state > #tags
-          Style hs = g_rt->st_tag_hover_css;
-          apply_css_resolved(&g_rt->st_tags_hover_scratch, hs);
-          // "#tags.active:hover" etc. refine the plain "#tags:hover"
-          apply_css_resolved(&g_rt->st_tags_hover_scratch,
-                             g_rt->st_tag_state_hover_css[si]);
-          st = &g_rt->st_tags_hover_scratch;
-        }
-        ents[n++] = (ModuleEntry){.text = g_cfg.tag_names[i], .st = st,
-                                  .module = "tags", .tag = i};
-      }
-      if (grp) {
-        if (n == first + 1) {
-          n = first; // no visible tags: no group box
-        } else {
-          const ModuleStyle *gs = &g_rt->st_workspaces;
-          // Tag margins only separate tags: no outer margin on the first
-          // (left) and last (right) button; #workspaces padding does that.
-          static ModuleStyle edge[2];
-          ModuleEntry *fe = &ents[first + 1], *le = &ents[n - 1];
-          edge[0] = *fe->st;
-          edge[0].margin_l = 0;
-          if (fe == le) {
-            edge[0].margin_r = 0;
-          } else {
-            edge[1] = *le->st;
-            edge[1].margin_r = 0;
-            le->st = &edge[1];
-          }
-          fe->st = &edge[0];
-          uint32_t bw = 0;
-          for (int k = first + 1; k < n; k++)
-            bw += module_entry_width(&ents[k]);
-          uint32_t lead = (uint32_t)(gs->margin_l + module_inset_l(gs));
-          uint32_t trail = (uint32_t)(gs->margin_r + module_inset_r(gs));
-          uint32_t total = lead + bw + trail, target = total;
-          if (gs->width > 0)
-            target = (uint32_t)module_fixed_outer(gs);
-          if ((int)target < gs->min_width)
-            target = (uint32_t)gs->min_width;
-          uint32_t extra = target > total ? target - total : 0;
-          ents[first].grp_w = lead + extra / 2;
-          ents[first].width = total + extra; // part of the raster cache key
-          ents[n++] = (ModuleEntry){.text = "", .st = &g_rt->st_workspaces,
-                                    .module = "workspaces", .tag = -1,
-                                    .grp = 2,
-                                    .grp_w = trail + extra - extra / 2};
-        }
-      }
+      n = append_tag_entries(bar, ents, max);
     }
     break;
   case M_LAYOUT:
@@ -2321,6 +2507,7 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
   apply_css_resolved(&styles[id],
                      style_resolve_classes(&g_style_sheet, css, e->hover_states,
                                            class_count(e), false));
+  match_refresh(&styles[id]);
   e->st = &styles[id];
 }
 
@@ -2358,6 +2545,7 @@ static int build_module_entries(Bar *bar, const int *order, int count,
         apply_css_resolved(&hover_st, style_resolve_classes(
                                           &g_style_sheet, hmod, e->hover_states,
                                           class_count(e), true));
+        match_refresh(&hover_st);
         e->st = &hover_st;
       }
     }
@@ -2369,14 +2557,11 @@ static int build_module_entries(Bar *bar, const int *order, int count,
           *text_n >= MAX_MODULE_ENTRIES)
         continue;
       // A fixed width wins over max-width and keeps text clear of borders.
-      int limit = e->st->width > 0 ? module_fixed_outer(e->st)
-                                   : e->st->max_width;
+      int limit = e->st->width > 0 ? e->st->width : e->st->max_width;
       if (limit <= 0)
         continue;
-      uint32_t extra = module_inset_l(e->st) + module_inset_r(e->st) +
-                       e->st->margin_l + e->st->margin_r;
       char *dst = texts[(*text_n)++];
-      fit_text_width(e->text, dst, 256, (uint32_t)limit, extra,
+      fit_text_width(e->text, dst, 256, (uint32_t)limit, 0,
                      e->st->font_weight);
       e->text = dst;
     }
@@ -2407,6 +2592,23 @@ static void fit_text_width(const char *text, char *out, size_t outsz,
   out[0] = '\0';
 }
 
+// width: match() is resolved after the entries are built, so the ellipsis
+// pass of append_module_entries never saw it: fit the text to the matched width.
+static void match_fit_text(ModuleEntry *ents, int n, char (*texts)[256],
+                           int *text_n) {
+  for (int i = 0; i < n; i++) {
+    ModuleEntry *e = &ents[i];
+    if (e->grp || e->is_tray || !e->st || !e->st->width_match ||
+        e->st->width <= 0 || !e->text || !*e->text ||
+        *text_n >= MAX_MODULE_ENTRIES)
+      continue;
+    char *dst = texts[(*text_n)++];
+    fit_text_width(e->text, dst, 256, (uint32_t)e->st->width, 0,
+                   e->st->font_weight);
+    e->text = dst;
+  }
+}
+
 static uint32_t module_entry_width(const ModuleEntry *e) {
   if (e->grp)
     return e->grp_w;
@@ -2416,13 +2618,187 @@ static uint32_t module_entry_width(const ModuleEntry *e) {
     return 0;
   int32_t mn, mx;
   uint32_t tw = text_metrics_w(e->st->font_weight, e->text, &mn, &mx);
-  uint32_t body = tw + e->st->pad_l + e->st->pad_r;
-  uint32_t mw = body + e->st->margin_l + e->st->margin_r;
-  if (e->st->width > 0)
-    return (uint32_t)module_fixed_outer(e->st);
-  if ((int)mw < e->st->min_width)
-    mw = (uint32_t)e->st->min_width;
-  return mw;
+  return module_outer_w(e->st, module_content_w(e->st, tw));
+}
+
+// Content width (what width / min-width match() copies): `width` if set, else
+// the text width raised to min-width. No padding, border or margins.
+static uint32_t module_entry_content(const ModuleEntry *e) {
+  if (e->grp)
+    return e->grp_cw;
+  if (e->is_tray)
+    return e->width;
+  if (!e->text || (!*e->text && !e->st->keep_empty))
+    return 0;
+  int32_t mn, mx;
+  uint32_t tw = text_metrics_w(e->st->font_weight, e->text, &mn, &mx);
+  return (uint32_t)module_content_w(e->st, tw);
+}
+
+// ---------- match(#module): widths ----------
+// `width` / `min-width: match(#module)` take the outer width the target has in
+// this layout pass. Once per pass (only when the style sheet has such a rule):
+// every entry that depends on nothing is measured as it is, the dependent
+// ones are filled in from those widths (a dependent target first gets its own
+// width filled in, so chains work; loops were dropped by the CSS parser), then
+// the layout runs on the final widths. The filled-in width is part of the
+// entry's style, so it is part of the raster cache key too.
+typedef struct {
+  const Bar *bar;
+  ModuleEntry *run[3]; // right, center, left entries
+  int n[3];
+  uint32_t val[MANGOBAR_MAX_MATCH_IDS][2]; // [target][0 width, 1 min-width]
+  uint8_t state[MANGOBAR_MAX_MATCH_IDS][2]; // 0 = todo, 1 = in progress, 2 = done
+  bool hid_done;                            // hidden tags measured
+  uint32_t hid_group;                       // content width of hidden tags
+} WidthMatch;
+
+static void match_fill_entry(WidthMatch *wm, ModuleEntry *e);
+static uint32_t match_width_of(WidthMatch *wm, int j, int kind);
+
+static inline bool entry_is_tag_button(const ModuleEntry *e) {
+  return e->tag >= 0 && e->module && strcmp(e->module, "tags") == 0;
+}
+
+// Fill in the dependent widths of a tag group: its buttons and itself, then
+// size the group around its buttons again. run[i] is the begin spacer.
+static void match_fill_group(WidthMatch *wm, ModuleEntry *run, int n, int i) {
+  ModuleEntry *beg = &run[i], *end = NULL;
+  int k = i + 1;
+  for (; k < n; k++) {
+    if (run[k].grp == 2) {
+      end = &run[k];
+      break;
+    }
+    match_fill_entry(wm, &run[k]);
+  }
+  if (!end)
+    return;
+  match_fill_entry(wm, beg);
+  match_fill_entry(wm, end);
+  uint32_t bw = 0;
+  for (int t = i + 1; t < k; t++)
+    bw += module_entry_width(&run[t]);
+  beg->grp_bw = bw;
+  group_fit(beg, end,
+            beg->st->match_dim ? beg->st : &g_rt->st_workspaces);
+}
+
+// In overview mode the tags are replaced by the overview label. Measure them
+// as if they were shown, so match(#workspaces) on #overview gives it the
+// content width of the group it replaces (unfilled: their own width /
+// min-width match()es are not followed here). #tags is never measured.
+static void match_measure_hidden_tags(WidthMatch *wm) {
+  static ModuleEntry hid[MAX_MODULE_ENTRIES];
+  wm->hid_done = true;
+  int n = append_tag_entries(wm->bar, hid, MAX_MODULE_ENTRIES);
+  uint32_t sum = 0;
+  for (int i = 0; i < n; i++) {
+    if (hid[i].grp == 1)
+      wm->hid_group = hid[i].grp_cw;
+    else if (entry_is_tag_button(&hid[i]))
+      sum += module_entry_content(&hid[i]);
+  }
+  if (!wm->hid_group)
+    wm->hid_group = sum;
+}
+
+// Content width of match target `j` (0 = hidden / empty). kind 0 = a width
+// match, 1 = a min-width match; only #tags and #battery tell them apart:
+// #tags gives the width / min-width its rule sets (0 when unset, never the
+// widest button), and #battery gives its central rule's value (0 when
+// unset) instead of any instance. #battery#BAT0 targets that instance.
+static uint32_t match_width_of(WidthMatch *wm, int j, int kind) {
+  if (wm->state[j][kind])
+    return wm->state[j][kind] == 2 ? wm->val[j][kind] : 0; // 1: loop
+  wm->state[j][kind] = 1;
+  const char *id = style_match_id(&g_style_sheet, j + 1);
+  bool want_tags = strcmp(id, "tags") == 0;
+  bool want_ws = strcmp(id, "workspaces") == 0;
+  bool want_ov = strcmp(id, "overview") == 0;
+  bool want_bat = strcmp(id, "battery") == 0;
+  uint32_t w = 0, sum = 0;
+  bool grouped = false, any_btn = false;
+  if (want_bat) {
+    const ModuleStyle *c = &g_rt->st_battery;
+    int v = kind ? c->min_width : c->width;
+    w = v > 0 ? (uint32_t)v : 0;
+    goto done;
+  }
+  for (int r = 0; r < 3; r++) {
+    for (int i = 0; i < wm->n[r]; i++) {
+      ModuleEntry *e = &wm->run[r][i];
+      if (e->grp == 1) { // the group box is one #workspaces entry
+        if (want_ws) {
+          match_fill_group(wm, wm->run[r], wm->n[r], i);
+          grouped = true;
+          if (e->grp_cw > w)
+            w = e->grp_cw;
+        }
+        continue;
+      }
+      if (e->grp == 2 || !e->module)
+        continue;
+      bool btn = entry_is_tag_button(e);
+      bool hit = btn ? (want_tags || want_ws)
+                 : strcmp(e->module, "tags") == 0 ? want_ov // the overview label
+                                                  : strcmp(e->module, id) == 0;
+      if (!hit)
+        continue;
+      match_fill_entry(wm, e);
+      if (btn)
+        any_btn = true;
+      if (btn && want_tags && !want_ws) {
+        int v = kind ? e->st->min_width : e->st->width;
+        if (v > 0 && (uint32_t)v > w)
+          w = (uint32_t)v;
+        continue;
+      }
+      uint32_t ew = module_entry_content(e);
+      if (btn && want_ws)
+        sum += ew; // no group box: the row of buttons
+      else if (ew > w)
+        w = ew; // several instances: the widest
+    }
+  }
+  if (want_ws && !grouped)
+    w = sum;
+  if (want_ws && !any_btn && !grouped && wm->bar->overview_mode) {
+    if (!wm->hid_done)
+      match_measure_hidden_tags(wm);
+    w = wm->hid_group;
+  }
+done:
+  wm->val[j][kind] = w;
+  wm->state[j][kind] = 2;
+  return w;
+}
+
+// Replace width / min-width of a dependent entry by the matched widths.
+static void match_fill_entry(WidthMatch *wm, ModuleEntry *e) {
+  ModuleStyle *st = e->st;
+  if (e->is_tray || !st || !st->match_dim)
+    return;
+  if (st->min_width_match && g_rt->match_tgt[st->min_width_match - 1])
+    st->min_width = (int)match_width_of(wm, st->min_width_match - 1, 1);
+  if (st->width_match && g_rt->match_tgt[st->width_match - 1])
+    st->width = (int)match_width_of(wm, st->width_match - 1, 0);
+}
+
+static void match_resolve_widths(const Bar *bar, ModuleEntry *right, int rn,
+                                 ModuleEntry *center, int cn, ModuleEntry *left,
+                                 int ln) {
+  WidthMatch wm = {.bar = bar,
+                   .run = {right, center, left},
+                   .n = {rn, cn, ln}};
+  for (int r = 0; r < 3; r++)
+    for (int i = 0; i < wm.n[r]; i++) {
+      ModuleEntry *e = &wm.run[r][i];
+      if (e->grp == 1)
+        match_fill_group(&wm, wm.run[r], wm.n[r], i);
+      else
+        match_fill_entry(&wm, e);
+    }
 }
 
 static EntryGeom layout_tray_entry(Bar *bar, const ModuleEntry *e, uint32_t x,
@@ -2987,6 +3363,39 @@ static void draw_bar(Bar *bar) {
                                      &rname_n);
   animate_entries(bar, 'r', right_ents, right_n, right_frames, now);
 
+  // --- Center modules (built first: their width decides how much space the
+  // left/right groups get) ---
+  ModuleEntry center_ents[MAX_MODULE_ENTRIES];
+  char center_texts[MAX_MODULE_ENTRIES][256];
+  char center_names[MAX_MODULE_ENTRIES][96];
+  int ctext_n = 0, cname_n = 0;
+  int center_n =
+      build_module_entries(bar, g_cfg.center_order, g_cfg.center_count,
+                           center_ents, MAX_MODULE_ENTRIES, center_texts,
+                           center_names, &ctext_n, &cname_n);
+  animate_entries(bar, 'c', center_ents, center_n, center_frames, now);
+
+  // --- Left modules (limited by center group or right group) ---
+  ModuleEntry scratch[MAX_MODULE_ENTRIES];
+  char scratch_texts[MAX_MODULE_ENTRIES][256];
+  char scratch_names[MAX_MODULE_ENTRIES][96];
+  int stext_n = 0, sname_n = 0;
+  int left_n = build_module_entries(bar, g_cfg.left_order, g_cfg.left_count,
+                                    scratch, MAX_MODULE_ENTRIES,
+                                    scratch_texts, scratch_names, &stext_n,
+                                    &sname_n);
+  animate_entries(bar, 'l', scratch, left_n, left_frames, now);
+  anim_frame_end(&bar->anim);
+
+  // width / min-width: match(#module): needs every module built (any group)
+  if (g_style_sheet.match_width) {
+    match_resolve_widths(bar, right_ents, right_n, center_ents, center_n,
+                         scratch, left_n);
+    match_fit_text(right_ents, right_n, right_texts, &rtext_n);
+    match_fit_text(center_ents, center_n, center_texts, &ctext_n);
+    match_fit_text(scratch, left_n, scratch_texts, &stext_n);
+  }
+
   // Total right width (no separators between modules)
   uint32_t right_total_w = 0;
   for (int i = 0; i < right_n; i++) {
@@ -2999,17 +3408,6 @@ static void draw_bar(Bar *bar) {
   uint32_t right_group_left =
       right_edge > right_total_w ? right_edge - right_total_w : 0;
 
-  // --- Center modules (built first: their width decides how much space the
-  // left/right groups get) ---
-  ModuleEntry center_ents[MAX_MODULE_ENTRIES];
-  char center_texts[MAX_MODULE_ENTRIES][256];
-  char center_names[MAX_MODULE_ENTRIES][96];
-  int ctext_n = 0, cname_n = 0;
-  int center_n =
-      build_module_entries(bar, g_cfg.center_order, g_cfg.center_count,
-                           center_ents, MAX_MODULE_ENTRIES, center_texts,
-                           center_names, &ctext_n, &cname_n);
-  animate_entries(bar, 'c', center_ents, center_n, center_frames, now);
   uint32_t center_cw = 0;
   uint32_t center_title_w = 0;
   bool center_has_title = false;
@@ -3043,17 +3441,7 @@ static void draw_bar(Bar *bar) {
     }
   }
 
-  // --- Left modules (limited by center group or right group) ---
-  ModuleEntry scratch[MAX_MODULE_ENTRIES];
-  char scratch_texts[MAX_MODULE_ENTRIES][256];
-  char scratch_names[MAX_MODULE_ENTRIES][96];
-  int stext_n = 0, sname_n = 0;
-  int left_n = build_module_entries(bar, g_cfg.left_order, g_cfg.left_count,
-                                    scratch, MAX_MODULE_ENTRIES,
-                                    scratch_texts, scratch_names, &stext_n,
-                                    &sname_n);
-  animate_entries(bar, 'l', scratch, left_n, left_frames, now);
-  anim_frame_end(&bar->anim);
+  // --- Left modules ---
   // Fixed left modules keep their natural width; the window is flexible but
   // gets a small floor so it is squeezed instead of vanishing entirely.
   uint32_t fixed_left_w = 0;
@@ -8196,13 +8584,7 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
   if (s.color_set)
     hex_to_pixman(s.color, &ms->fg);
   if (s.background_set || s.image_set) {
-    if (!ms->has_img) { // bg is the plain color (may be a built-in default)
-      double r, g, bl, al;
-      pixman_color_to_doubles(&ms->bg, &r, &g, &bl, &al);
-      ms->base_bg = (uint32_t)(r * 255 + .5) << 24 |
-                    (uint32_t)(g * 255 + .5) << 16 |
-                    (uint32_t)(bl * 255 + .5) << 8 | (uint32_t)(al * 255 + .5);
-    }
+    bg_ensure_base(ms);
     if (s.background_set)
       ms->base_bg = s.background;
     if (s.image_set) {
@@ -8213,13 +8595,7 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
       ms->grad_in1 = s.grad_in1;
       ms->grad_in2 = s.grad_in2;
     }
-    ms->bg_gradient = ms->has_img;
-    hex_to_pixman(ms->has_img ? style_over(ms->img_start, ms->base_bg)
-                              : ms->base_bg,
-                  &ms->bg);
-    hex_to_pixman(ms->has_img ? style_over(ms->img_end, ms->base_bg)
-                              : ms->base_bg,
-                  &ms->gradient_end);
+    bg_recompose(ms);
   }
   if (s.padding_left_set)
     ms->pad_l = s.padding_left;
@@ -8253,6 +8629,27 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
     ms->animation = s.animation;
   if (s.font_weight_set)
     snprintf(ms->font_weight, sizeof(ms->font_weight), "%s", s.font_weight);
+  // match(#module): a number clears it (the number is also the value a
+  // failed match keeps), a match wins over a number set before it.
+  if (s.width_set || s.width_match)
+    ms->width_match = s.width_match;
+  if (s.min_width_set || s.min_width_match)
+    ms->min_width_match = s.min_width_match;
+  if (s.padding_left_set || s.padding_left_match)
+    ms->pad_l_match = s.padding_left_match;
+  if (s.padding_right_set || s.padding_right_match)
+    ms->pad_r_match = s.padding_right_match;
+  if (s.font_weight_set || s.font_weight_match)
+    ms->font_weight_match = s.font_weight_match;
+  ms->match_dim = ms->width_match || ms->min_width_match;
+  ms->match_static = ms->pad_l_match || ms->pad_r_match ||
+                     ms->font_weight_match;
+  for (int k = 0; k < MV_COUNT; k++) {
+    if (style_sets_numeric(&s, k) || s.vmatch[k])
+      ms->vmatch[k] = s.vmatch[k];
+    if (ms->vmatch[k])
+      ms->match_static = true;
+  }
 }
 
 static void apply_css(ModuleStyle *ms, const char *module, const char *state) {
@@ -8293,6 +8690,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   hex_to_pixman(empty_bg_color_hex, &rt->st_tags[3].bg);
   hex_to_pixman(inactive_fg_color_hex, &rt->st_tags[4].fg);
   hex_to_pixman(inactive_bg_color_hex, &rt->st_tags[4].bg);
+  rt->st_tags_base = rt->st_tags[4]; // #tags as a match() target: its defaults
 
   hex_to_pixman(layout_fg_color_hex, &rt->st_layout.fg);
   hex_to_pixman(layout_bg_color_hex, &rt->st_layout.bg);
@@ -8355,6 +8753,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css(&rt->st_tags[2], "tags", "urgent");
   apply_css(&rt->st_tags[3], "tags", "empty");
   apply_css(&rt->st_tags[4], "tags", "inactive");
+  apply_css(&rt->st_tags_base, "tags", NULL);
   static const char *const names[5] = {"active", "occupied", "urgent", "empty",
                                        "inactive"};
   for (int i = 0; i < 5; i++) // "#tags:not(.x)"
@@ -8435,7 +8834,8 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
                                                     "workspaces", NULL));
     rt->ws_group = w->bg.alpha || w->bg_gradient || w->pad_l || w->pad_r ||
                    w->margin_l || w->margin_r || w->width > 0 ||
-                   w->min_width > 0;
+                   w->min_width > 0 || w->width_match || w->min_width_match ||
+                   w->pad_l_match || w->pad_r_match;
     for (int i = 0; i < 4 && !rt->ws_group; i++)
       rt->ws_group = w->border_w[i] > 0;
   }
@@ -8449,6 +8849,34 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     char sel[96];
     snprintf(sel, sizeof(sel), "custom-%s", profile->config.customs[i].name);
     apply_css(&rt->st_custom[i], sel, NULL);
+  }
+
+  // match(#module): find the targets, then copy padding /
+  // font-weight into the styles that match them (widths: draw_bar)
+  for (int i = 0; i < g_style_sheet.match_count; i++) {
+    const char *id = style_match_id(&g_style_sheet, i + 1);
+    rt->match_tgt[i] = match_target_style(rt, id);
+    if (!rt->match_tgt[i])
+      style_warn_once("match(#%s): unknown module, ignored", id);
+  }
+  if (g_style_sheet.match_count) {
+    ModuleStyle *every[] = {
+        &rt->st_tags[0], &rt->st_tags[1], &rt->st_tags[2], &rt->st_tags[3],
+        &rt->st_tags[4], &rt->st_tags_base, &rt->st_layout, &rt->st_title,
+        &rt->st_clock, &rt->st_clock_date, &rt->st_cpu, &rt->st_mem,
+        &rt->st_brightness, &rt->st_wireplumber, &rt->st_wireplumber_muted,
+        &rt->st_wireplumber_disconnected, &rt->st_keymode,
+        &rt->st_keyboardlayout, &rt->st_network, &rt->st_network_connected,
+        &rt->st_network_wifi, &rt->st_network_ethernet,
+        &rt->st_network_disconnected, &rt->st_hide_clients, &rt->st_battery,
+        &rt->st_overview, &rt->st_separator, &rt->st_tray, &rt->st_bar,
+        &rt->st_bar_sel, &rt->st_workspaces};
+    for (size_t i = 0; i < sizeof(every) / sizeof(every[0]); i++)
+      if (every[i]->match_static)
+        match_resolve_static(rt, every[i], true, 0);
+    for (int i = 0; i < profile->config.custom_count; i++)
+      if (rt->st_custom[i].match_static)
+        match_resolve_static(rt, &rt->st_custom[i], true, 0);
   }
 
   // Top margin comes from the #bar CSS margin.
@@ -8473,9 +8901,9 @@ static void init_runtimes(void) {
       rt->bar_h = (uint32_t)min_h;
     // Keep tag/layout buttons at least as wide as the bar is tall.
     for (int j = 0; j < 5; j++)
-      rt->st_tags[j].min_width =
+      rt->st_tags[j].outer_min =
           (int)rt->bar_h + rt->st_tags[j].margin_l + rt->st_tags[j].margin_r;
-    rt->st_layout.min_width =
+    rt->st_layout.outer_min =
         (int)rt->bar_h + rt->st_layout.margin_l + rt->st_layout.margin_r;
   }
 }

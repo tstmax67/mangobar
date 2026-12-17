@@ -8,6 +8,8 @@
 #define MANGOBAR_MAX_STYLE_RULES 512
 #define MANGOBAR_MAX_SELECTORS 16
 #define MANGOBAR_MAX_VARS 64
+// Distinct `match(#module)` targets in one style sheet (further ones are ignored)
+#define MANGOBAR_MAX_MATCH_IDS 16
 
 #define MANGOBAR_MAX_TRANSITIONS 4
 #define MANGOBAR_MAX_KEYFRAMES 16
@@ -38,6 +40,26 @@ typedef struct {
     int direction; // 0=normal 1=reverse 2=alternate 3=alternate-reverse
     Easing easing;
 } AnimationSpec;
+
+// match(#module) kinds that copy a value at load time (Style.vmatch[])
+enum {
+    MV_BG,      // background: the whole background (color + gradient)
+    MV_BGCOLOR, // background-color: only the color layer
+    MV_COLOR,   // color
+    MV_ALIGN,   // text-align
+    MV_RADIUS,  // border-radius
+    MV_MLEFT,   // margin-left (also `margin`)
+    MV_MRIGHT,  // margin-right (also `margin`)
+    MV_MAXW,    // max-width
+    MV_TRANS,   // transition
+    MV_ANIM,    // animation
+    MV_BW,      // border width, 4 sides (top, right, bottom, left)
+    MV_BC = MV_BW + 4, // border color, 4 sides
+    MV_COUNT = MV_BC + 4
+};
+
+enum { AN_NAME = 1, AN_DUR = 2, AN_DELAY = 4, AN_ITER = 8, AN_DIR = 16,
+       AN_EASE = 32, AN_ALL = 63 };
 
 // Single style declaration block
 typedef struct {
@@ -83,8 +105,19 @@ typedef struct {
     AnimationSpec animation;
     bool transition_set;
     bool animation_set;
+    // Which animation sub-properties were set (AN_* bits): each one is merged
+    // on its own, so a later rule replaces only what it sets.
+    unsigned char anim_mask;
     char font_weight[24]; // per-rule font-weight; empty = inherit the global one
     bool font_weight_set;
+    // match(#module): 1 + index into StyleSheet.match_ids, 0 = none. A match
+    // is never stored as a number; it wins over a number set before it, and
+    // a number set after it clears it. The other half of the property (the
+    // *_set flag and the value) keeps the previous value for a failed match.
+    unsigned char width_match, min_width_match;
+    unsigned char padding_left_match, padding_right_match;
+    unsigned char font_weight_match;
+    unsigned char vmatch[MV_COUNT]; // same encoding, indexed by MV_*
 } Style;
 
 typedef struct {
@@ -135,6 +168,10 @@ typedef struct {
     char tooltip_font_family[128];
     char tooltip_font_weight[32];
     int menu_radius; // 0 = use default 10
+    // Targets of match(#module), interned (the Style *_match fields index it)
+    char match_ids[MANGOBAR_MAX_MATCH_IDS][48];
+    int match_count;
+    bool match_width; // some rule has a width / min-width match()
     bool loaded;
 } StyleSheet;
 
@@ -197,6 +234,18 @@ const char *style_font_string(const StyleSheet *ss, const char *fallback);
 // Rewrite the style=/weight= parts of an fcft font name for another weight.
 void style_font_with_weight(const char *base, const char *weight, char *out,
                             size_t outsz);
+
+// Target module id of a match() reference (`m` = 1 + index, as stored in the
+// Style *_match fields); NULL for 0 / out of range.
+const char *style_match_id(const StyleSheet *ss, int m);
+
+// True when `s` sets MV_* property `k` to a number / color (a plain value,
+// not a match()): such a value replaces a match() of the same property.
+bool style_sets_numeric(const Style *s, int k);
+
+// Print "mangobar: <msg>" to stderr, once per distinct message for the whole
+// run (so redraws and reloads never repeat a warning).
+void style_warn_once(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Find default style file path; 0 found (fills out), -1 not found
 int style_find_default_path(char *out, size_t outsz);
