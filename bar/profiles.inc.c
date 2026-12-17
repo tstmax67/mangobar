@@ -71,12 +71,64 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
   }
 }
 
+static ProfileRuntime *s_init_rt; // profile being initialized
+
+// CSS name of module `id` of the profile config, "" if it has none.
+static void module_css_name(const MangoConfig *c, int id, char *name,
+                            size_t sz) {
+  static const char *const ids[] = {
+      [M_TAGS] = "tags",           [M_LAYOUT] = "layout",
+      [M_TITLE] = "title",         [M_TRAY] = "tray",
+      [M_CPU] = "cpu",             [M_MEM] = "mem",
+      [M_BRIGHTNESS] = "brightness", [M_WIREPLUMBER] = "wireplumber",
+      [M_CLOCK_TIME] = "clock",    [M_CLOCK_DATE] = "clock",
+      [M_KEYMODE] = "keymode",     [M_KBLAYOUT] = "keyboardlayout",
+      [M_NETWORK] = "network",     [M_HIDE_CLIENTS] = "hideclients",
+      [M_BATTERY] = "battery"};
+  name[0] = '\0';
+  if (id >= M_CUSTOM && id < M_CUSTOM + MANGOBAR_MAX_CUSTOM)
+    snprintf(name, sz, "custom-%s", c->customs[id - M_CUSTOM].name);
+  else if (id >= M_BATTERY && id < M_BATTERY + MANGOBAR_MAX_BATTERIES)
+    snprintf(name, sz, "battery");
+  else if (id > M_NONE && id < M_BATTERY && ids[id])
+    snprintf(name, sz, "%s", ids[id]);
+}
+
+// Container (box_ids[k]) that lists `module`, NULL if none does. A module in
+// several containers takes the first (left, center, right).
+static const char *module_container(const ProfileRuntime *rt,
+                                    const char *module) {
+  if (!rt || !rt->profile)
+    return NULL;
+  if (strcmp(module, "overview") == 0 || strcmp(module, "workspaces") == 0)
+    module = "tags";
+  const MangoConfig *c = &rt->profile->config;
+  const int *order[3] = {c->left_order, c->center_order, c->right_order};
+  const int count[3] = {c->left_count, c->center_count, c->right_count};
+  for (int k = 0; k < 3; k++)
+    for (int i = 0; i < count[k]; i++) {
+      char name[96];
+      module_css_name(c, order[k][i], name, sizeof(name));
+      if (strcmp(name, module) == 0)
+        return box_ids[k];
+    }
+  return NULL;
+}
+
+// "*", "#modules-<side> *" of the module's container, then the module's own
+// rules. ("#bar *" styles the containers, not the modules.)
+static Style resolve_module(const char *module, const char *state) {
+  return style_resolve_in_container(
+      &g_style_sheet, module_container(s_init_rt, module), module, state);
+}
+
 static void apply_css(ModuleStyle *ms, const char *module, const char *state) {
-  apply_css_resolved(ms, style_resolve(&g_style_sheet, module, state));
+  apply_css_resolved(ms, resolve_module(module, state));
 }
 
 static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile) {
   rt->profile = profile;
+  s_init_rt = rt;
   ModuleStyle *all[] = {&rt->st_tags[0], &rt->st_tags[1], &rt->st_tags[2],
                         &rt->st_tags[3], &rt->st_tags[4], &rt->st_layout,
                         &rt->st_title,   &rt->st_clock,   &rt->st_clock_date, &rt->st_cpu,
@@ -182,6 +234,9 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   // Hover overlays take only ":hover" rules: base "*" / "#tags" rules here
   // would override the colors of the tag's state (e.g. #tags.empty).
   Style hov_all = style_resolve_state_only(&g_style_sheet, "*", "hover");
+  Style hov_sc = style_resolve_container_state(
+      &g_style_sheet, module_container(rt, "tags"), "hover");
+  hov_all = style_overlay(&hov_all, &hov_sc);
   Style hov_tags = style_resolve_state_only(&g_style_sheet, "tags", "hover");
   rt->st_tag_hover_css = style_overlay(&hov_all, &hov_tags);
   {
@@ -206,7 +261,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   rt->st_brightness.keep_empty = true; // visible without a "format"
   rt->st_battery.keep_empty = true; // visible (empty) without a battery
   {
-    Style wp_base = style_resolve(&g_style_sheet, "wireplumber", NULL);
+    Style wp_base = resolve_module("wireplumber", NULL);
     Style wp_muted =
         style_resolve_module_only(&g_style_sheet, "wireplumber", "muted");
     apply_css_resolved(&rt->st_wireplumber, wp_base);
@@ -222,7 +277,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   // Network: base #network plus combinable .connected/.disconnected and
   // .wifi/.ethernet states, so a link change can restyle the module.
   {
-    Style net_base = style_resolve(&g_style_sheet, "network", NULL);
+    Style net_base = resolve_module("network", NULL);
     Style net_conn =
         style_resolve_module_only(&g_style_sheet, "network", "connected");
     Style net_wifi =
@@ -258,10 +313,13 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
       rt->ws_group = w->border_w[i] > 0;
   }
   for (int k = 0; k < 3; k++) {
-    // Module-only: "*" defaults do not apply to containers.
-    Style bs = style_resolve_module_only(&g_style_sheet, box_ids[k], NULL);
+    // "#bar *", then "#modules-<side>": "*" defaults do not apply to
+    // containers.
+    Style bs = style_resolve_box(&g_style_sheet, box_ids[k]);
     apply_css_resolved(&rt->st_box[k], bs);
     rt->st_box[k].keep_empty = true;
+    if (style_has_bar_star(&g_style_sheet))
+      rt->box_on[k] = true;
     for (int i = 0; i < g_style_sheet.rule_count; i++)
       if (!g_style_sheet.rules[i].parent[0] &&
           strcmp(g_style_sheet.rules[i].module, box_ids[k]) == 0)

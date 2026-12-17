@@ -79,12 +79,17 @@ static int box_drop_cut(ModuleEntry *ents, int n) {
 static int build_box(Bar *bar, int k, const int *order, int count,
                      ModuleEntry *ents, char (*texts)[256], char (*names)[96],
                      int *text_n, int *name_n) {
-  if (!g_rt->box_on[k])
-    return build_module_entries(bar, order, count, ents, MAX_MODULE_ENTRIES,
-                                texts, names, text_n, name_n);
+  g_box = k;
+  if (!g_rt->box_on[k]) {
+    int n0 = build_module_entries(bar, order, count, ents, MAX_MODULE_ENTRIES,
+                                  texts, names, text_n, name_n);
+    g_box = -1;
+    return n0;
+  }
   int n = build_module_entries(bar, order, count, ents + 1,
                                MAX_MODULE_ENTRIES - 2, texts, names, text_n,
                                name_n);
+  g_box = -1;
   uint32_t w = 0;
   for (int i = 1; i <= n; i++)
     w += module_entry_width(&ents[i]);

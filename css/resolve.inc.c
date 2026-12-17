@@ -258,8 +258,23 @@ Style style_resolve_classes(const StyleSheet *ss, const char *module,
   return s;
 }
 
-Style style_resolve(const StyleSheet *ss, const char *module,
-                    const char *state) {
+// Apply "#scope *" rules (state-less, or matching `state`).
+static void apply_scoped_star(const StyleSheet *ss, Style *s,
+                              const char *scope, const char *state) {
+  if (!scope || !scope[0])
+    return;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (!r->parent[0] || strcmp(r->parent, scope) != 0 ||
+        strcmp(r->module, "*") != 0)
+      continue;
+    if (r->state[0] == '\0' || (state && strcmp(r->state, state) == 0))
+      apply_rule(s, r);
+  }
+}
+
+Style style_resolve_in_container(const StyleSheet *ss, const char *container,
+                                 const char *module, const char *state) {
   Style s = {0};
   // 1. "*" rules
   for (int i = 0; i < ss->rule_count; i++) {
@@ -271,7 +286,10 @@ Style style_resolve(const StyleSheet *ss, const char *module,
          (state && strcmp(r->state, state) == 0)))
       apply_rule(&s, r);
   }
-  // 2. "#module"
+  // 2. "#modules-<side> *" ("#bar *" styles the containers, not modules:
+  //    see style_resolve_box)
+  apply_scoped_star(ss, &s, container, state);
+  // 3. "#module"
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
     if (r->parent[0])
@@ -279,7 +297,7 @@ Style style_resolve(const StyleSheet *ss, const char *module,
     if (strcmp(r->module, module) == 0 && r->state[0] == '\0')
       apply_rule(&s, r);
   }
-  // 3. "#module.state"
+  // 4. "#module.state"
   if (state && state[0]) {
     for (int i = 0; i < ss->rule_count; i++) {
       const StyleRule *r = &ss->rules[i];
@@ -291,6 +309,51 @@ Style style_resolve(const StyleSheet *ss, const char *module,
     }
   }
   return s;
+}
+
+Style style_resolve(const StyleSheet *ss, const char *module,
+                    const char *state) {
+  return style_resolve_in_container(ss, NULL, module, state);
+}
+
+Style style_resolve_container_state(const StyleSheet *ss,
+                                    const char *container,
+                                    const char *state) {
+  Style s = {0};
+  if (!state || !state[0] || !container || !container[0])
+    return s;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (r->parent[0] && strcmp(r->parent, container) == 0 &&
+        strcmp(r->module, "*") == 0 && strcmp(r->state, state) == 0)
+      apply_rule(&s, r);
+  }
+  return s;
+}
+
+// True when the sheet has a state-less "#bar *" rule.
+bool style_has_bar_star(const StyleSheet *ss) {
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (r->parent[0] && strcmp(r->parent, "bar") == 0 &&
+        strcmp(r->module, "*") == 0 && r->state[0] == '\0')
+      return true;
+  }
+  return false;
+}
+
+// "#bar *" (state-less: containers have no states), then the container's own
+// "#modules-<side>" rules. "*" does not apply.
+Style style_resolve_box(const StyleSheet *ss, const char *container) {
+  Style s = {0};
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (r->parent[0] && strcmp(r->parent, "bar") == 0 &&
+        strcmp(r->module, "*") == 0 && r->state[0] == '\0')
+      apply_rule(&s, r);
+  }
+  Style own = style_resolve_module_only(ss, container, NULL);
+  return style_overlay(&s, &own);
 }
 
 Style style_resolve_module_only(const StyleSheet *ss, const char *module,

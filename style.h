@@ -193,6 +193,24 @@ int style_sheet_parse(StyleSheet *ss, const char *buf);
 // "*", "#module", "#module.state"; later rules override earlier ones
 Style style_resolve(const StyleSheet *ss, const char *module, const char *state);
 
+// Like style_resolve(), with the scoped wildcard "#<container> *" applied
+// between "*" and "#module" (container: "modules-left" / "-center" /
+// "-right", or NULL). "#bar *" does not reach modules: it styles the
+// containers themselves (style_resolve_box).
+Style style_resolve_in_container(const StyleSheet *ss, const char *container,
+                                 const char *module, const char *state);
+
+// Only the "#<container> *:state" rules (e.g. :hover).
+Style style_resolve_container_state(const StyleSheet *ss,
+                                    const char *container, const char *state);
+
+// Style of a container box (container: "modules-left" / "-center" /
+// "-right"): "#bar *", then the "#<container>" rules. "*" does not apply.
+Style style_resolve_box(const StyleSheet *ss, const char *container);
+
+// True when the sheet has a "#bar *" rule (every container gets a box).
+bool style_has_bar_star(const StyleSheet *ss);
+
 // Resolve only the #module / #module.state rules (skip "*"), so aliases like
 // #workspaces can be overlaid without re-applying the global defaults.
 Style style_resolve_module_only(const StyleSheet *ss, const char *module,

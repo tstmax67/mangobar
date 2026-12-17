@@ -19,7 +19,9 @@
     font-weight: bold;
 }
 
-* {
+/* "#bar *" styles the containers (#modules-left / -center / -right), not the
+ * modules, so the module defaults are set per container. */
+#modules-left *, #modules-center *, #modules-right * {
     color: #ebdbb2;
     background-color: #504945;
     padding: 0px 10px;

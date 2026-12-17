@@ -463,6 +463,8 @@ static inline bool entry_is_tag_button(const ModuleEntry *e) {
   return e->tag >= 0 && e->module && strcmp(e->module, "tags") == 0;
 }
 
+static int g_box = -1; // container being built (0..2), -1 = none
+
 static int build_module_entries(Bar *bar, const int *order, int count,
                                 ModuleEntry *ents, int max,
                                 char (*texts)[256], char (*names)[96],
@@ -489,7 +491,11 @@ static int build_module_entries(Bar *bar, const int *order, int count,
             strcmp(e->module, "clock.date") == 0      ? "clock"
             : strncmp(e->module, "battery#", 8) == 0 ? "battery"
                                                      : e->module;
-        Style hs = style_resolve_state_only(&g_style_sheet, hmod, "hover");
+        // "#modules-<side> *:hover", then "#module:hover"
+        Style hs = style_resolve_container_state(
+            &g_style_sheet, g_box >= 0 ? box_ids[g_box] : NULL, "hover");
+        Style hm = style_resolve_state_only(&g_style_sheet, hmod, "hover");
+        hs = style_overlay(&hs, &hm);
         hover_st = *e->st;
         // Order: state:hover > #module:hover > state > #module
         apply_css_resolved(&hover_st, hs);

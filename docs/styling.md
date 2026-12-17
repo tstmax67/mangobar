@@ -24,20 +24,30 @@ description: Style mangobar modules using its supported CSS subset.
 ## Containers: `#modules-left`, `#modules-center`, `#modules-right`
 
 ```css
-#modules-left { background: #282828; color: #fabd2f; padding: 0 6px; border-radius: 10px; }
+#modules-left { background: #282828; padding: 0 6px; border-radius: 10px; }
 ```
 
 Each is a box around that section's modules (no box without rules or visible
 modules). Background, border, padding, margin, width, etc. apply to the box only
-and are drawn behind the modules. `color`, `font-weight` and `text-align` are
-also inherited: they override `*`, but not a module's own rules. `*` does not
-style containers. States / `:hover`, `font-family`, `font-size`, and `margin-top`
+and are drawn behind the modules. Nothing is inherited by the modules inside.
+`*` does not style containers.
+`#bar *` is the default style of all three containers: it is applied to each of
+them before its own `#modules-*` rule, and every container gets a box (when it
+shows modules). It does **not** style the modules inside. To set a default for
+modules, use `*` or `#modules-left *` (the modules of one container).
+
+```css
+#bar * { background: #282828; padding: 0 6px; border-radius: 10px; }
+#modules-right { background: #3c3836; } /* overrides #bar * for this container */
+```
+
+`#bar *` has no states: `#bar *:hover` does nothing. States / `:hover`, `font-family`, `font-size`, and `margin-top`
 are not supported on them.
 
 `width` / `max-width` limit the room for the modules.
 A module that does not fit whole is not drawn,
 nor are those after it (the tag group counts
-as one). `match()` on a module sees what it inherits.
+as one).
 
 Containers can `match()` each other only, modules cannot `match()` a container.
 

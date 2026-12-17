@@ -278,7 +278,9 @@ static bool parse_chain_selector(const char *sel, char *parent, size_t psz,
   for (char *t = strtok_r(buf, " \t\r\n", &save); t && n < 8;
        t = strtok_r(NULL, " \t\r\n", &save))
     toks[n++] = t;
-  if (n < 2 || toks[n - 1][0] != '#' || toks[n - 2][0] != '#')
+  // The last compound is an #id, or "*" under #bar / #modules-<side>
+  bool star = n >= 2 && toks[n - 1][0] == '*';
+  if (n < 2 || (toks[n - 1][0] != '#' && !star) || toks[n - 2][0] != '#')
     return false;
   // Nearest ancestor only; deeper ancestors (#bar ...) are accepted and ignored
   const char *a = toks[n - 2] + 1;
@@ -287,7 +289,10 @@ static bool parse_chain_selector(const char *sel, char *parent, size_t psz,
     return false;
   memcpy(parent, a, al);
   parent[al] = '\0';
-  const char *m = toks[n - 1] + 1;
+  if (star && strcmp(parent, "bar") != 0 &&
+      strncmp(parent, "modules-", 8) != 0)
+    return false;
+  const char *m = toks[n - 1] + (star ? 0 : 1);
   size_t ml = strcspn(m, ".:");
   if (ml == 0 || ml >= msz)
     return false;
@@ -297,10 +302,34 @@ static bool parse_chain_selector(const char *sel, char *parent, size_t psz,
   if (m[ml]) {
     snprintf(state, ssz, "%s", m + ml + 1);
   }
-  // "#bar #cpu" / "#bar > #cpu": the bar is the implicit root, not a scope
-  if (strcmp(parent, "bar") == 0 || strcmp(parent, "*") == 0)
+  // "#bar #cpu" / "#bar > #cpu": the bar is the implicit root, not a scope.
+  // "#bar *" keeps its scope: it sits between "*" and "#module".
+  if ((strcmp(parent, "bar") == 0 && strcmp(module, "*") != 0) ||
+      strcmp(parent, "*") == 0)
     parent[0] = '\0';
   return true;
+}
+
+// True when any selector of the list is "#bar *" / "#modules-<side> *"
+// (with or without ">"), i.e. a scoped wildcard over the child modules.
+static bool selector_is_scoped_star(const char *sel) {
+  const char *p = sel;
+  while (*p) {
+    while (*p && (isspace((unsigned char)*p) || *p == ','))
+      p++;
+    const char *s = p;
+    while (*p && *p != ',')
+      p++;
+    const char *e = p;
+    while (e > s && isspace((unsigned char)e[-1]))
+      e--;
+    const char *l = e;
+    while (l > s && !isspace((unsigned char)l[-1]) && l[-1] != '>')
+      l--;
+    if (e > s && *s == '#' && l > s && *l == '*')
+      return true;
+  }
+  return false;
 }
 
 static void parse_selector(const char *sel, char *module, size_t msz,
@@ -603,7 +632,8 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
     bool is_tooltip_rule = strstr(selector, "#tooltip") != NULL;
     s_decl_tooltip = is_tooltip_rule;
     s_font_weight_global = selector_targets_whole_bar(selector);
-    bool is_box_rule = strstr(selector, "#modules-") != NULL;
+    bool is_box_rule = strstr(selector, "#modules-") != NULL ||
+                       selector_is_scoped_star(selector);
     bool is_bar_rule = selector_is_bar(selector);
 
     // Declaration block
@@ -621,7 +651,7 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
         continue;
       if (is_box_rule && (strcmp(prop, "font-size") == 0 ||
                           strcmp(prop, "font-family") == 0)) {
-        style_warn_once("'%s' is not supported in #modules-* rules (ignored)",
+        style_warn_once("'%s' is not supported in #modules-* / #bar * rules (ignored)",
                         prop);
         continue;
       }
