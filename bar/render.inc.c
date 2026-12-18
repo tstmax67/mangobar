@@ -94,7 +94,13 @@ static void entry_signature(const Bar *bar, const ModuleEntry *e, char *ident,
       snprintf(key + o, ksz - (size_t)o, "|t%016llx|s%d|n%d",
                (unsigned long long)th, e->tray_icon_size, n);
   } else if ((size_t)o < ksz - 1) {
-    snprintf(key + o, ksz - (size_t)o, "|%s", e->text ? e->text : "");
+    // Hash the whole text: copying it into the fixed-size key cut long module
+    // texts short, so a change past the cut (e.g. a trailing elapsed time)
+    // looked like "unchanged" and the old raster was reused.
+    uint64_t th = 1469598103934665603ULL;
+    for (const char *p = e->text ? e->text : ""; *p; p++)
+      th = hash_mix(th, (unsigned char)*p);
+    snprintf(key + o, ksz - (size_t)o, "|%016llx", (unsigned long long)th);
   }
 }
 
@@ -759,6 +765,9 @@ static void draw_bar(Bar *bar) {
         ps && ps->x0 == ns->x0 && ps->x1 == ns->x1 && ps->y0 == ns->y0 &&
         ps->y1 == ns->y1;
     bool key_same = ps && strcmp(ps->key, ns->key) == 0;
+    if (mpd_debug() && le->e.module && !strcmp(le->e.module, "mpd"))
+      fprintf(stderr, "[mpd] draw: key_same=%d text='%s'\n", key_same,
+              le->e.text ? le->e.text : "");
 
     if (ps && key_same && !bar->paint_all) {
       ns->raster = ps->raster;

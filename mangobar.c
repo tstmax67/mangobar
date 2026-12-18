@@ -81,6 +81,8 @@
 
 #include "bar/layout.inc.c" // module layout and painting
 
+#include "bar/mpd.inc.c" // MPD client (idle mode)
+
 #include "bar/entries.inc.c" // module entries
 
 #include "bar/box_match.inc.c" // containers and match() widths

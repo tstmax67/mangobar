@@ -19,7 +19,7 @@ typedef struct {
   ModuleStyle st_hide_clients, st_battery;
   ModuleStyle st_brightness, st_wireplumber, st_wireplumber_muted;
   ModuleStyle st_wireplumber_disconnected;
-  ModuleStyle st_keymode, st_keyboardlayout;
+  ModuleStyle st_keymode, st_keyboardlayout, st_mpd;
   ModuleStyle st_custom[MANGOBAR_MAX_CUSTOM];
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
   ModuleStyle st_workspaces; // whole tag group (#workspaces)
@@ -71,6 +71,7 @@ static ModuleStyle *match_target_style(ProfileRuntime *rt, const char *id) {
       {"brightness", offsetof(ProfileRuntime, st_brightness)},
       {"wireplumber", offsetof(ProfileRuntime, st_wireplumber)},
       {"keymode", offsetof(ProfileRuntime, st_keymode)},
+      {"mpd", offsetof(ProfileRuntime, st_mpd)},
       {"keyboardlayout", offsetof(ProfileRuntime, st_keyboardlayout)},
       {"network", offsetof(ProfileRuntime, st_network)},
       {"hideclients", offsetof(ProfileRuntime, st_hide_clients)},

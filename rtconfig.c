@@ -14,8 +14,15 @@ MangoConfig *g_cfg_ptr = &legacy_cfg;
 static MangoConfig *parse_target = &legacy_cfg;
 
 static void cfg_set(char *dst, size_t sz, const char *s) {
-  if (s)
-    snprintf(dst, sz, "%s", s);
+  if (!s)
+    return;
+  snprintf(dst, sz, "%s", s);
+  if (strlen(s) >= sz) { // truncated: do not leave half a UTF-8 character
+    size_t l = sz - 1;
+    while (l > 0 && ((unsigned char)s[l] & 0xC0) == 0x80)
+      l--;
+    dst[l] = '\0';
+  }
 }
 
 // Strip // and block comments, and trailing commas (JSONC compatible)
@@ -202,6 +209,8 @@ static int module_id(const char *name) {
     return M_CLOCK_TIME;
   if (strcmp(name, "clock#date") == 0)
     return M_CLOCK_DATE;
+  if (strcmp(name, "mpd") == 0)
+    return M_MPD;
   if (strcmp(name, "keymode") == 0 || strcmp(name, "mango/keymode") == 0)
     return M_KEYMODE;
   if (strcmp(name, "keyboardlayout") == 0 ||
@@ -664,6 +673,62 @@ static void parse_module_configs(cJSON *root) {
     set_module_actions(m, "keymode");
   }
 
+  m = cJSON_GetObjectItemCaseSensitive(root, "mpd");
+  if (cJSON_IsObject(m)) {
+    MangoConfig *t = parse_target;
+    cfg_str(m, "server", t->mpd_server, sizeof(t->mpd_server));
+    t->mpd_port = cfg_int(m, "port", t->mpd_port);
+    cfg_str(m, "password", t->mpd_password, sizeof(t->mpd_password));
+    t->mpd_retry_interval =
+        cfg_int(m, "retry-interval", t->mpd_retry_interval);
+    if (t->mpd_retry_interval < 1)
+      t->mpd_retry_interval = 1;
+    t->mpd_connect_timeout =
+        cfg_int(m, "connect-timeout", t->mpd_connect_timeout);
+    if (t->mpd_connect_timeout < 0)
+      t->mpd_connect_timeout = 0;
+    t->mpd_playing_interval =
+        cfg_int(m, "playing-interval", t->mpd_playing_interval);
+    if (t->mpd_playing_interval < 50)
+      t->mpd_playing_interval = 50;
+    cfg_str(m, "format", t->mpd_format, sizeof(t->mpd_format));
+    cfg_str(m, "format-paused", t->mpd_format_paused,
+            sizeof(t->mpd_format_paused));
+    cfg_str(m, "format-stopped", t->mpd_format_stopped,
+            sizeof(t->mpd_format_stopped));
+    cfg_str(m, "format-disconnected", t->mpd_format_disconnected,
+            sizeof(t->mpd_format_disconnected));
+    cfg_str(m, "tooltip-format-paused", t->mpd_tooltip_paused,
+            sizeof(t->mpd_tooltip_paused));
+    cfg_str(m, "tooltip-format-stopped", t->mpd_tooltip_stopped,
+            sizeof(t->mpd_tooltip_stopped));
+    cfg_str(m, "tooltip-format-disconnected", t->mpd_tooltip_disconnected,
+            sizeof(t->mpd_tooltip_disconnected));
+    cfg_str(m, "unknown-tag", t->mpd_unknown_tag, sizeof(t->mpd_unknown_tag));
+    cJSON *si = cJSON_GetObjectItemCaseSensitive(m, "state-icons");
+    if (cJSON_IsObject(si)) {
+      cfg_str(si, "playing", t->mpd_state_playing, sizeof(t->mpd_state_playing));
+      cfg_str(si, "paused", t->mpd_state_paused, sizeof(t->mpd_state_paused));
+      cfg_str(si, "stopped", t->mpd_state_stopped,
+              sizeof(t->mpd_state_stopped));
+      cfg_str(si, "disconnected", t->mpd_state_disconnected,
+              sizeof(t->mpd_state_disconnected));
+    }
+    static const char *const tkeys[4] = {"consume-icons", "random-icons",
+                                         "repeat-icons", "single-icons"};
+    for (int i = 0; i < 4; i++) {
+      cJSON *ti = cJSON_GetObjectItemCaseSensitive(m, tkeys[i]);
+      if (!cJSON_IsObject(ti))
+        continue;
+      cfg_str(ti, "on", t->mpd_toggle[i].on, sizeof(t->mpd_toggle[i].on));
+      cfg_str(ti, "off", t->mpd_toggle[i].off, sizeof(t->mpd_toggle[i].off));
+      cfg_str(ti, "oneshot", t->mpd_toggle[i].oneshot,
+              sizeof(t->mpd_toggle[i].oneshot));
+    }
+    cfg_alt(m, "mpd");
+    set_module_actions(m, "mpd");
+  }
+
   m = cJSON_GetObjectItemCaseSensitive(root, "keyboardlayout");
   if (!cJSON_IsObject(m))
     m = cJSON_GetObjectItemCaseSensitive(root, "language");
@@ -905,6 +970,22 @@ static void defaults_into(MangoConfig *cfg) {
   snprintf(cfg->clock_date_format, sizeof(cfg->clock_date_format), "%s",
            "%m-%d %a");
   snprintf(cfg->keymode_format, sizeof(cfg->keymode_format), "%s", "{}");
+  cfg->mpd_server[0] = cfg->mpd_password[0] = '\0';
+  cfg->mpd_port = 0;
+  cfg->mpd_retry_interval = 5;
+  cfg->mpd_connect_timeout = 30;
+  cfg->mpd_playing_interval = 1000;
+  // No formats by default: the module shows nothing until "format" is set;
+  // the per-state formats fall back to "format".
+  cfg->mpd_format[0] = cfg->mpd_format_paused[0] = '\0';
+  cfg->mpd_format_stopped[0] = cfg->mpd_format_disconnected[0] = '\0';
+  cfg->mpd_tooltip_paused[0] = cfg->mpd_tooltip_stopped[0] =
+      cfg->mpd_tooltip_disconnected[0] = '\0';
+  snprintf(cfg->mpd_unknown_tag, sizeof(cfg->mpd_unknown_tag), "N/A");
+  snprintf(cfg->mpd_state_playing, sizeof(cfg->mpd_state_playing), "▶");
+  snprintf(cfg->mpd_state_paused, sizeof(cfg->mpd_state_paused), "⏸");
+  cfg->mpd_state_stopped[0] = cfg->mpd_state_disconnected[0] = '\0';
+  memset(cfg->mpd_toggle, 0, sizeof(cfg->mpd_toggle));
   snprintf(cfg->keyboardlayout_format, sizeof(cfg->keyboardlayout_format),
            "%s", "{}");
   snprintf(cfg->network_format, sizeof(cfg->network_format), "%s",

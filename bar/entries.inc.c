@@ -268,6 +268,16 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                               .module = "clock.date", .tag = -1,
                               .hover_states = {"date"}};
     break;
+  case M_MPD:
+    dst = texts[(*text_n)++];
+    mpd_render(&g_cfg,
+               mpd_pick_format(&g_cfg, module_fmt("mpd", g_cfg.mpd_format, bar),
+                               false),
+               dst, 256);
+    ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_mpd,
+                              .module = "mpd", .tag = -1,
+                              .hover_states = {mpd_state_name()}};
+    break;
   case M_KEYMODE:
     dst = texts[(*text_n)++];
     format_value(module_fmt("keymode", g_cfg.keymode_format, bar), bar->keymode,
@@ -449,6 +459,17 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
       add_class(e, "discharging");
     if (bar->battery_on_ac[bi])
       add_class(e, "plugged");
+  } else if (id == M_MPD) {
+    // #mpd.playing / .paused / .stopped / .disconnected, plus the options
+    add_class(e, mpd_state_name());
+    if (mpd_connected()) {
+      if (g_mpd.d.consume)
+        add_class(e, "consume");
+      if (g_mpd.d.random)
+        add_class(e, "random");
+      if (g_mpd.d.repeat)
+        add_class(e, "repeat");
+    }
   } else if (id == M_CPU || id == M_MEM || id == M_BRIGHTNESS ||
              id == M_WIREPLUMBER) {
     add_class(e, threshold_state(css,

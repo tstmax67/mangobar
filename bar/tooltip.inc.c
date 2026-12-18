@@ -110,6 +110,11 @@ static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
                                                     bar->wireplumber_pct);
     format_wireplumber(fmt, bar->wireplumber_pct, icon,
                   bar->wireplumber_bt ? g_cfg.wireplumber_bt_icon : "", out, n);
+  } else if (!strcmp(m, "mpd")) {
+    fmt = mpd_pick_format(&g_cfg, fmt, true);
+    if (!fmt || !fmt[0])
+      return false;
+    mpd_render(&g_cfg, fmt, out, n);
   } else if (!strcmp(m, "layout")) {
     if (!fmt)
       return false;

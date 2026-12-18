@@ -219,6 +219,7 @@ static void sync_used_modules(void) {
     USES(M_CLOCK_TIME, USE_CLOCK);
     USES(M_CLOCK_DATE, USE_CLOCK);
     USES(M_TRAY, USE_TRAY);
+    USES(M_MPD, USE_MPD);
 #undef USES
     if (cfg_has_modules(c, M_BATTERY, M_BATTERY + MANGOBAR_MAX_BATTERIES - 1))
       used |= USE_BATTERY;

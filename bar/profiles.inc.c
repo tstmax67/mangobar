@@ -86,7 +86,7 @@ static void module_css_name(const MangoConfig *c, int id, char *name,
       [M_CPU] = "cpu",             [M_MEM] = "mem",
       [M_BRIGHTNESS] = "brightness", [M_WIREPLUMBER] = "wireplumber",
       [M_CLOCK_TIME] = "clock",    [M_CLOCK_DATE] = "clock",
-      [M_KEYMODE] = "keymode",     [M_KBLAYOUT] = "keyboardlayout",
+      [M_KEYMODE] = "keymode",   [M_MPD] = "mpd",     [M_KBLAYOUT] = "keyboardlayout",
       [M_NETWORK] = "network",     [M_HIDE_CLIENTS] = "hideclients",
       [M_BATTERY] = "battery"};
   name[0] = '\0';
@@ -137,7 +137,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
                         &rt->st_tags[3], &rt->st_tags[4], &rt->st_layout,
                         &rt->st_title,   &rt->st_clock,   &rt->st_clock_date, &rt->st_cpu,
                         &rt->st_mem,     &rt->st_brightness, &rt->st_wireplumber,
-                        &rt->st_keymode, &rt->st_keyboardlayout, &rt->st_network,
+                        &rt->st_keymode, &rt->st_mpd, &rt->st_keyboardlayout, &rt->st_network,
                         &rt->st_hide_clients, &rt->st_battery, &rt->st_overview,
                         &rt->st_separator, &rt->st_tray, &rt->st_bar, &rt->st_bar_sel,
                         &rt->st_workspaces, &rt->st_box[0], &rt->st_box[1],
@@ -187,6 +187,8 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   }
   hex_to_pixman(clock_fg_color_hex, &rt->st_clock_date.fg);
   hex_to_pixman(clock_bg_color_hex, &rt->st_clock_date.bg);
+  hex_to_pixman(mpd_fg_color_hex, &rt->st_mpd.fg);
+  hex_to_pixman(mpd_bg_color_hex, &rt->st_mpd.bg);
   hex_to_pixman(keymode_fg_color_hex, &rt->st_keymode.fg);
   hex_to_pixman(keymode_bg_color_hex, &rt->st_keymode.bg);
   hex_to_pixman(keyboardlayout_fg_color_hex, &rt->st_keyboardlayout.fg);
@@ -277,6 +279,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
                        style_overlay(&wp_base, &wp_disc));
   }
   apply_css(&rt->st_keymode, "keymode", NULL);
+  apply_css(&rt->st_mpd, "mpd", NULL);
   apply_css(&rt->st_keyboardlayout, "keyboardlayout", NULL);
   // Network: base #network plus combinable .connected/.disconnected and
   // .wifi/.ethernet states, so a link change can restyle the module.
@@ -379,7 +382,7 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
         &rt->st_tags[4], &rt->st_tags_base, &rt->st_layout, &rt->st_title,
         &rt->st_clock, &rt->st_clock_date, &rt->st_cpu, &rt->st_mem,
         &rt->st_brightness, &rt->st_wireplumber, &rt->st_wireplumber_muted,
-        &rt->st_wireplumber_disconnected, &rt->st_keymode,
+        &rt->st_wireplumber_disconnected, &rt->st_keymode, &rt->st_mpd,
         &rt->st_keyboardlayout, &rt->st_network, &rt->st_network_connected,
         &rt->st_network_wifi, &rt->st_network_ethernet,
         &rt->st_network_disconnected, &rt->st_hide_clients, &rt->st_battery,

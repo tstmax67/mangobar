@@ -11,6 +11,7 @@
 		"keymode",
 		"layout",
 		"memory",
+		"mpd",
 		"network",
 		"wireplumber",
 		"tags",

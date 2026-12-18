@@ -379,7 +379,7 @@ static int signal_fd = -1;
 enum {
   USE_CPU = 1 << 0, USE_MEM = 1 << 1, USE_NET = 1 << 2, USE_BACKLIGHT = 1 << 3,
   USE_VOLUME = 1 << 4, USE_BATTERY = 1 << 5, USE_CLOCK = 1 << 6,
-  USE_TRAY = 1 << 7,
+  USE_TRAY = 1 << 7, USE_MPD = 1 << 8,
 };
 static unsigned g_used;
 

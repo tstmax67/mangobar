@@ -4,10 +4,10 @@ static void event_loop() {
   while (running) {
     sync_used_modules();
     int tray_fd = tray ? tray_get_fd(tray) : -1;
-    struct pollfd fds[8];
+    struct pollfd fds[10];
     int bat_idx = -1;
     int nfds = 0, ipc_idx = -1, tray_idx = -1, wpa_idx = -1, udev_idx = -1;
-    int signal_idx = -1, reload_idx = -1;
+    int signal_idx = -1, reload_idx = -1, mpd_idx = -1;
     fds[nfds++] =
         (struct pollfd){.fd = wl_fd, .events = POLLIN | POLLERR | POLLHUP};
     if (signal_fd >= 0) {
@@ -39,6 +39,12 @@ static void event_loop() {
         fds[nfds++] = (struct pollfd){.fd = bfd, .events = POLLIN};
       }
     }
+    if (g_mpd.fd >= 0) {
+      mpd_idx = nfds;
+      fds[nfds++] = (struct pollfd){
+          .fd = g_mpd.fd,
+          .events = (short)(g_mpd.phase == MP_CONNECTING ? POLLOUT : POLLIN)};
+    }
     if (g_reload_fd >= 0) {
       reload_idx = nfds;
       fds[nfds++] = (struct pollfd){.fd = g_reload_fd, .events = POLLIN};
@@ -46,6 +52,7 @@ static void event_loop() {
     // Short timeout while refreshing or the menu is open.
     int timeout =
         poll_timeout_ms(&g_config_set.profiles[0].config, trim_pending);
+    cap_ms(&timeout, mpd_timeout_ms());
     if (sys_refresh)
       timeout = 100;
     else {
@@ -163,6 +170,17 @@ static void event_loop() {
     if (bat_idx >= 0 && (fds[bat_idx].revents & POLLIN) &&
         battery_bus_drain())
       last_batt_sec = 0; // refresh the battery now
+    {
+      bool mpd_dirty = false;
+      if (mpd_idx >= 0 && (fds[mpd_idx].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP)))
+        mpd_dirty = mpd_dispatch();
+      if (mpd_tick())
+        mpd_dirty = true;
+      if (mpd_dirty) {
+        Bar *b;
+        wl_list_for_each(b, &bar_list, link) b->redraw = true;
+      }
+    }
     reload_tick();
     if (sys_refresh) {
       sys_refresh = false;

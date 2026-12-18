@@ -33,9 +33,15 @@ enum MangoModule {
   M_KBLAYOUT,
   M_NETWORK,
   M_HIDE_CLIENTS,
+  M_MPD,
   M_BATTERY,
   M_CUSTOM = 100, // + index into g_cfg.customs
 };
+
+// "on" / "off" (and "oneshot" for single) icons of an MPD option
+typedef struct {
+  char on[16], off[16], oneshot[16];
+} MpdToggleIcons;
 
 typedef struct {
   char name[64]; // e.g. "power" -> CSS #custom-power
@@ -159,6 +165,23 @@ typedef struct {
   char clock_time_format[128];
   char clock_date_format[128];
   char keymode_format[64];
+  char mpd_server[128];   // unix socket path or host; empty = $MPD_HOST / default
+  int mpd_port;           // 0 = $MPD_PORT / 6600
+  char mpd_password[256];
+  int mpd_retry_interval;         // seconds between reconnect attempts
+  int mpd_connect_timeout;        // seconds for connect + handshake; 0 = off
+  int mpd_playing_interval;       // ms between status re-reads while playing
+  char mpd_format[256];
+  char mpd_format_paused[256];       // empty = reuse mpd_format
+  char mpd_format_stopped[256];      // empty = hide the module
+  char mpd_format_disconnected[256]; // empty = hide the module
+  char mpd_tooltip_paused[256];       // empty = reuse tooltip-format
+  char mpd_tooltip_stopped[256];      // empty = reuse tooltip-format
+  char mpd_tooltip_disconnected[256]; // empty = reuse tooltip-format
+  char mpd_unknown_tag[32];
+  char mpd_state_playing[16], mpd_state_paused[16];
+  char mpd_state_stopped[16], mpd_state_disconnected[16];
+  MpdToggleIcons mpd_toggle[4]; // consume, random, repeat, single
   char keyboardlayout_format[64];
   char network_format[64];
   char network_format_disconnected[64]; // empty = reuse network_format
