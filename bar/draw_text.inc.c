@@ -1,3 +1,5 @@
+#include <fontconfig/fontconfig.h>
+
 // ========== Wayland buffers ==========
 static int allocate_shm_file(size_t size) {
   int fd = memfd_create("mangobar", MFD_CLOEXEC);
@@ -222,12 +224,74 @@ static struct fcft_font *font_for_scale(int scale) {
   return cache[scale];
 }
 
-// ---------- Per-module font weight ----------
-// A module's `font-weight` picks a variant of the bar font (same family and
-// size, other weight). Variants are cached by weight + scale.
-#define WFONT_MAX 16
+// ---------- Config font: family name or font file ----------
+static bool font_is_path(const char *s) {
+  size_t n = strcspn(s, ":");
+  if (!n)
+    return false;
+  if (s[0] == '/' || s[0] == '~' || (s[0] == '.' && s[1] == '/'))
+    return true;
+  static const char *const ext[] = {".ttf", ".otf", ".ttc", ".otc"};
+  for (size_t i = 0; i < sizeof(ext) / sizeof(ext[0]); i++) {
+    size_t l = strlen(ext[i]);
+    if (n > l && !strncasecmp(s + n - l, ext[i], l))
+      return true;
+  }
+  return false;
+}
+
+static void fc_escape(const char *in, char *out, size_t sz) {
+  size_t o = 0;
+  for (; *in && o + 2 < sz; in++) {
+    if (strchr("\\-:,=", *in))
+      out[o++] = '\\';
+    out[o++] = *in;
+  }
+  out[o] = '\0';
+}
+
+// Turn the config `font` into an fcft/fontconfig pattern. A family name is
+// used as is. A font file ("/path/f.ttf[:size=N]", "~/f.otf") is registered
+// with fontconfig and matched by its family and file.
+static void font_spec_from_config(const char *cfg, char *out, size_t sz) {
+  if (!font_is_path(cfg)) {
+    snprintf(out, sz, "%s", cfg);
+    return;
+  }
+  size_t n = strcspn(cfg, ":");
+  char path[PATH_MAX];
+  const char *home = getenv("HOME");
+  if (cfg[0] == '~' && (cfg[1] == '/' || n == 1) && home)
+    snprintf(path, sizeof(path), "%s%.*s", home, (int)n - 1, cfg + 1);
+  else
+    snprintf(path, sizeof(path), "%.*s", (int)n, cfg);
+  const char *rest = cfg + n; // ":size=N:..." or ""
+  char fam[256] = "", epath[2 * PATH_MAX];
+  FcConfigAppFontAddFile(NULL, (const FcChar8 *)path);
+  FcFontSet *fs = FcFontSetCreate();
+  if (fs) {
+    FcFileScan(fs, NULL, NULL, NULL, (const FcChar8 *)path, FcFalse);
+    FcChar8 *name = NULL;
+    if (fs->nfont > 0 &&
+        FcPatternGetString(fs->fonts[0], FC_FAMILY, 0, &name) == FcResultMatch)
+      fc_escape((const char *)name, fam, sizeof(fam));
+    FcFontSetDestroy(fs);
+  }
+  if (!fam[0])
+    fprintf(stderr, "mangobar: cannot read font file '%s'\n", path);
+  fc_escape(path, epath, sizeof(epath));
+  bool has_size = strstr(rest, ":size=") || strstr(rest, ":pixelsize=");
+  snprintf(out, sz, "%s:file=%s%s%s", fam, epath, rest,
+           has_size ? "" : ":size=12");
+}
+
+// ---------- Per-module font weight and size ----------
+// A module's `font-weight` / `font-size` pick a variant of the bar font.
+// Variants are cached by (size, weight, scale).
+#define WFONT_MAX 32
 static struct {
   char weight[24];
+  double size;
   int scale;
   struct fcft_font *f;
 } wfont_cache[WFONT_MAX];
@@ -245,17 +309,20 @@ static bool weight_is_regular(const char *w) {
          !strcmp(w, "400");
 }
 
-// Font for a module weight at `scale`, or NULL when the default bar font
-// (global weight) should be used.
-static struct fcft_font *font_for_weight(const char *weight, int scale) {
-  if (!weight || !*weight)
-    return NULL;
+// Font for a module weight / size (0 = bar size) at `scale`, or NULL when
+// the default bar font should be used.
+static struct fcft_font *font_for_weight(const char *weight, double size,
+                                         int scale) {
   const char *gw = g_style_sheet.font_weight;
-  if (!strcasecmp(weight, gw) || (weight_is_regular(weight) &&
-                                  weight_is_regular(gw)))
+  bool wdef = !weight || !*weight || !strcasecmp(weight, gw) ||
+              (weight_is_regular(weight) && weight_is_regular(gw));
+  if (size < 0)
+    size = 0;
+  if (wdef && size <= 0)
     return NULL;
   if (scale < 1)
     scale = 1;
+  const char *kw = wdef ? "" : weight;
   int free_slot = -1;
   for (int i = 0; i < WFONT_MAX; i++) {
     if (!wfont_cache[i].f) {
@@ -263,41 +330,32 @@ static struct fcft_font *font_for_weight(const char *weight, int scale) {
         free_slot = i;
       continue;
     }
-    if (wfont_cache[i].scale == scale && !strcmp(wfont_cache[i].weight, weight))
+    if (wfont_cache[i].scale == scale && wfont_cache[i].size == size &&
+        !strcmp(wfont_cache[i].weight, kw))
       return wfont_cache[i].f == font ? NULL : wfont_cache[i].f;
   }
   if (free_slot < 0)
     return NULL;
-  char name[256];
-  style_font_with_weight(g_font_base, weight, name, sizeof(name));
-  if (scale > 1) {
-    const char *key = ":pixelsize=";
-    const char *sp = strstr(name, key);
-    if (!sp) {
-      key = ":size=";
-      sp = strstr(name, key);
-    }
-    if (sp) {
-      char *rest;
-      double logical = strtod(sp + strlen(key), &rest);
-      char scaled[256];
-      snprintf(scaled, sizeof(scaled), "%.*s%s%g%s", (int)(sp - name), name,
-               key, logical > 0 ? logical * scale : 0, rest);
-      snprintf(name, sizeof(name), "%s", scaled);
-    }
-  }
-  struct fcft_font *f = fcft_from_name(1, (const char *[]){name}, NULL);
+  char name[256], sized[256];
+  if (wdef)
+    snprintf(name, sizeof(name), "%s", g_font_base);
+  else
+    style_font_with_weight(g_font_base, weight, name, sizeof(name));
+  style_font_with_size(name, size, scale, sized, sizeof(sized));
+  struct fcft_font *f = fcft_from_name(1, (const char *[]){sized}, NULL);
   snprintf(wfont_cache[free_slot].weight, sizeof(wfont_cache[free_slot].weight),
-           "%s", weight);
+           "%s", kw);
+  wfont_cache[free_slot].size = size;
   wfont_cache[free_slot].scale = scale;
   wfont_cache[free_slot].f = f ? f : font; // failed: fall back to the bar font
   return f;
 }
 
-// Text width using the module's own weight (`weight` may be NULL / "").
-static uint32_t text_metrics_w(const char *weight, const char *text,
-                               int32_t *min_x, int32_t *max_x) {
-  struct fcft_font *f = font_for_weight(weight, 1);
+// Text width using the module's own weight / size (weight may be NULL / "").
+static uint32_t text_metrics_w(const char *weight, double size,
+                               const char *text, int32_t *min_x,
+                               int32_t *max_x) {
+  struct fcft_font *f = font_for_weight(weight, size, 1);
   return text_metrics_font(f ? f : font, text, min_x, max_x);
 }
 
@@ -313,16 +371,21 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
                           pixman_image_t *fg, pixman_image_t *fg_mask,
                           pixman_image_t *bg, pixman_color_t *fg_color,
                           pixman_color_t *bg_color, uint32_t max_x,
-                          uint32_t buf_h, const char *weight) {
+                          uint32_t buf_h, const char *weight, double fsize) {
   if (!text || !*text || x >= max_x)
     return x;
   uint32_t scale = g_draw_scale > 0 ? g_draw_scale : 1;
   struct fcft_font *df = g_draw_font ? g_draw_font : font;
-  struct fcft_font *wf = font_for_weight(weight, (int)scale);
-  if (wf)
-    df = wf;
+  struct fcft_font *wf = font_for_weight(weight, fsize, (int)scale);
   uint32_t dx = x * scale;
   uint32_t dy = y * scale;
+  if (wf) {
+    // y is the baseline for the bar font: re-centre it for this font
+    struct fcft_font *ref = df;
+    df = wf;
+    dy = (uint32_t)((int32_t)dy + ((df->ascent - df->descent) -
+                                   (ref->ascent - ref->descent)) / 2);
+  }
   uint32_t dmax = max_x * scale;
   uint32_t dbuf = buf_h * scale;
   // x is the glyph-box left; pen starts minus the first glyph's left bearing

@@ -18,7 +18,7 @@ description: Style mangobar modules using its supported CSS subset.
 | `min-width` | Minimum module width |
 | `text-align` | `left`, `center` or `right`: where text sits when the box is wider than the text. Default: centered for tags/layout, left for others. Tooltips: also aligns wrapped/multi-line text (default centered box) |
 | `max-width` | Maximum module width; longer text is cut with `...` (tooltips wrap instead). Includes padding and margins, like `min-width` |
-| `font-family` / `font-size` | Font settings (global only) |
+| `font-size` | Per module (`#clock { font-size: 14px }`) and per container (`#modules-left *`, `#modules-left > *`). Set on `*` it is the default size. The font family is set in the config file (`font`), not in CSS |
 | `font-weight` | Per module (`#layout { font-weight: bold }` leaves `#tags` alone). Set on `*` or `#bar` it is the default for every module; `#menu` and `#tooltip` have their own |
 
 ## Containers: `#modules-left`, `#modules-center`, `#modules-right`
@@ -41,7 +41,7 @@ modules, use `*` or `#modules-left *` (the modules of one container).
 #modules-right { background: #3c3836; } /* overrides #bar * for this container */
 ```
 
-`#bar *` has no states: `#bar *:hover` does nothing. States / `:hover`, `font-family`, `font-size`, and `margin-top`
+`#bar *` has no states: `#bar *:hover` does nothing. States / `:hover` and `margin-top`
 are not supported on them.
 
 `width` / `max-width` limit the room for the modules.
@@ -64,7 +64,7 @@ another module. Supported: `width`, `min-width`, `padding` (`padding-left`,
 `max-width`, `transition`, `animation`, and the border properties (`border`,
 `border-width`, `border-color` and the per-side `border-top`,
 `border-left-width`, `border-bottom-color`, ...). Any other property is ignored with a warning.
-`font-size` and `font-family` are global only, so there is no per-module value to copy,
+`font-size` is not copied,
 `margin-top` is not supported because modules
 have no top margin. The target can be any module id: `#cpu`, `#mem`, `#network`,
 `#clock`, `#clock.date`, `#workspaces`, `#tags`, `#overview`, `#battery`,
@@ -228,8 +228,8 @@ follows the bar style.
 Supported properties: `color`, `background` (alpha can be used),
 `border-color`, `border-radius` (`-1` gives a pill shape), `min-width` (text stays centered),
 `padding`, `padding-left`, `padding-right`, `width`, `min-width`, `max-width`, `text-align`,
-`font-family`, `font-size` and `font-weight`.
-Font settings not set in `#tooltip` follow the bar's global font.
+`font-size` and `font-weight`.
+Font settings not set in `#tooltip` follow the bar's global font. The font family is set only by `font` in the config file.
 
 ```css
 #tooltip {
@@ -239,7 +239,6 @@ Font settings not set in `#tooltip` follow the bar's global font.
     border-radius: 6px;
     padding-left: 8px;
     padding-right: 8px;
-    font-family: "JetBrains Mono";
     font-weight: bold;
     font-size: 12px;
 }

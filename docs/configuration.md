@@ -19,6 +19,7 @@ profile syntax and examples.
 | --- | --- | --- | --- |
 | `height` | int | `30` | Bar height in logical pixels |
 | `layer` | string | `top` | Layer: `top`, `overlay` or `bottom` |
+| `font` | string | `Maple Mono NF CN:style=Bold:size=24` | Font family: a fontconfig name, or a font file path (starts with `/`, `~` or `./`, or ends in `.ttf`/`.otf`; optional `:size=N`). The only place the family is set: `font-family` is not accepted in CSS |
 | `buffer-scale` | int | `1` | HiDPI multiplier on top of the output's Wayland scale; leave `1` to follow the display scale automatically |
 | `css` / `style` | string | — | Path to the CSS style file (overrides the default location) |
 | `scroll-interval` | int (ms) | `0` | Debounce window for scroll actions (see below) |

@@ -75,7 +75,7 @@ static EntryGeom layout_module(Bar *bar, const char *module, int tag,
   if (!text || (!*text && !st->keep_empty))
     return g;
   int32_t mn = 0, mx = 0;
-  uint32_t tw = text_metrics_w(st->font_weight, text, &mn, &mx);
+  uint32_t tw = text_metrics_w(st->font_weight, st->font_size, text, &mn, &mx);
   uint32_t mw = module_outer_w(st, module_content_w(st, tw));
   int inner = (int)mw - st->margin_l - st->margin_r;
   uint32_t body = inner > 0 ? (uint32_t)inner : 0;
@@ -100,7 +100,7 @@ static void paint_module(Bar *bar, const char *module, int tag,
   if (!text || (!*text && !st->keep_empty))
     return;
   int32_t mn = 0, mx = 0;
-  uint32_t tw = text_metrics_w(st->font_weight, text, &mn, &mx);
+  uint32_t tw = text_metrics_w(st->font_weight, st->font_size, text, &mn, &mx);
   uint32_t x1 = g->x1;
   uint32_t x2 = g->x2;
   uint32_t max_x = g->x2;
@@ -165,7 +165,7 @@ static void paint_module(Bar *bar, const char *module, int tag,
                  (align == 2 ? (inner - tw) / 2 : (inner - tw));
     }
     draw_text(text, text_x, y, fg, fg_mask, NULL, &st->fg, NULL, max_x, buf_h,
-              st->font_weight);
+              st->font_weight, st->font_size);
   }
 }
 
@@ -336,13 +336,13 @@ static int module_max_length(const char *module) {
 // Truncate text so its rendered width (with "...") is at most max_px.
 static void truncate_text_to_width(char *dest, const char *src,
                                    size_t dest_size, uint32_t max_px,
-                                   const char *weight) {
+                                   const char *weight, double fsize) {
   char tmp[256];
   int maxc = 256;
   while (maxc > 0) {
     truncate_utf8_string(tmp, src, sizeof(tmp), maxc);
     int32_t mn, mx;
-    uint32_t tw = text_metrics_w(weight, tmp, &mn, &mx);
+    uint32_t tw = text_metrics_w(weight, fsize, tmp, &mn, &mx);
     if (tw <= max_px || maxc <= 1) {
       snprintf(dest, dest_size, "%s", tmp);
       return;

@@ -16,6 +16,7 @@ deps = [
   dependency('threads'),
   dependency('wayland-client'),
   dependency('fcft'),
+  dependency('fontconfig'),
   dependency('pixman-1'),
   dependency('cairo'),
   dependency('pango'),

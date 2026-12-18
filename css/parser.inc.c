@@ -206,41 +206,17 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
   } else if (strcmp(prop, "margin-right") == 0) {
     st->margin_right = parse_int(val);
     st->margin_right_set = true;
-  } else if (strcmp(prop, "font-family") == 0) {
-    if (val[0]) {
-      // Take only the first family name, strip quotes and fallbacks
-      const char *p = val;
-      while (*p && isspace((unsigned char)*p))
-        p++;
-      char fam[sizeof(ss->font_family)];
-      size_t n = 0;
-      bool quoted = false;
-      if (*p == '"' || *p == '\'') {
-        quoted = true;
-        p++;
-      }
-      while (*p && n + 1 < sizeof(fam)) {
-        if (quoted && (*p == '"' || *p == '\'')) {
-          p++;
-          break;
-        }
-        if (!quoted && *p == ',')
-          break;
-        fam[n++] = *p++;
-      }
-      while (n > 0 && isspace((unsigned char)fam[n - 1]))
-        n--;
-      fam[n] = '\0';
-      if (fam[0]) {
-        strncpy(ss->font_family, fam, sizeof(ss->font_family) - 1);
-        ss->font_family[sizeof(ss->font_family) - 1] = '\0';
+  } else if (strcmp(prop, "font-size") == 0) {
+    double v = atof(val);
+    if (v > 0) {
+      if (s_font_weight_global) { // `*`: the bar's default size
+        ss->font_size = v;
         ss->font_set = true;
+      } else {
+        st->font_size = v;
+        st->font_size_set = true;
       }
     }
-  } else if (strcmp(prop, "font-size") == 0) {
-    ss->font_size = atof(val);
-    if (ss->font_size > 0)
-      ss->font_set = true;
   } else if (strcmp(prop, "font-weight") == 0) {
     if (val[0]) {
       snprintf(st->font_weight, sizeof(st->font_weight), "%s", val);
@@ -308,28 +284,6 @@ static bool parse_chain_selector(const char *sel, char *parent, size_t psz,
       strcmp(parent, "*") == 0)
     parent[0] = '\0';
   return true;
-}
-
-// True when any selector of the list is "#bar *" / "#modules-<side> *"
-// (with or without ">"), i.e. a scoped wildcard over the child modules.
-static bool selector_is_scoped_star(const char *sel) {
-  const char *p = sel;
-  while (*p) {
-    while (*p && (isspace((unsigned char)*p) || *p == ','))
-      p++;
-    const char *s = p;
-    while (*p && *p != ',')
-      p++;
-    const char *e = p;
-    while (e > s && isspace((unsigned char)e[-1]))
-      e--;
-    const char *l = e;
-    while (l > s && !isspace((unsigned char)l[-1]) && l[-1] != '>')
-      l--;
-    if (e > s && *s == '#' && l > s && *l == '*')
-      return true;
-  }
-  return false;
 }
 
 static void parse_selector(const char *sel, char *module, size_t msz,
@@ -632,8 +586,6 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
     bool is_tooltip_rule = strstr(selector, "#tooltip") != NULL;
     s_decl_tooltip = is_tooltip_rule;
     s_font_weight_global = selector_targets_whole_bar(selector);
-    bool is_box_rule = strstr(selector, "#modules-") != NULL ||
-                       selector_is_scoped_star(selector);
     bool is_bar_rule = selector_is_bar(selector);
 
     // Declaration block
@@ -645,33 +597,23 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       char *vp;
       if (!next_decl(&p, prop, sizeof(prop), val, sizeof(val), &vp))
         break;
-      // Fonts other than the weight are global: a container must not set them
       // Fonts are not supported in #bar rules: silently ignored
       if (is_bar_rule && strncmp(prop, "font-", 5) == 0)
         continue;
-      if (is_box_rule && (strcmp(prop, "font-size") == 0 ||
-                          strcmp(prop, "font-family") == 0)) {
-        style_warn_once("'%s' is not supported in #modules-* / #bar * rules (ignored)",
-                        prop);
+      // The font family comes from the config file only: silently ignored
+      if (strcmp(prop, "font-family") == 0)
         continue;
-      }
       if (prop[0]) {
         if (is_tooltip_rule && strcmp(prop, "font-size") == 0)
           tfs = parse_int(vp);
-        else if (is_tooltip_rule && (strcmp(prop, "font-family") == 0 ||
-                                     strcmp(prop, "font-weight") == 0)) {
+        else if (is_tooltip_rule && strcmp(prop, "font-weight") == 0) {
           // Parse with the shared code, keep the result for the tooltip only
           // and restore the bar's global font.
-          char of[sizeof(ss->font_family)], ow[sizeof(ss->font_weight)];
+          char ow[sizeof(ss->font_weight)];
           bool os = ss->font_set;
-          memcpy(of, ss->font_family, sizeof(of));
           memcpy(ow, ss->font_weight, sizeof(ow));
           apply_decl(ss, &decl, prop, vp);
-          if (strcmp(prop, "font-family") == 0)
-            snprintf(tff, sizeof(tff), "%s", ss->font_family);
-          else
-            snprintf(tfw, sizeof(tfw), "%s", decl.font_weight);
-          memcpy(ss->font_family, of, sizeof(of));
+          snprintf(tfw, sizeof(tfw), "%s", decl.font_weight);
           memcpy(ss->font_weight, ow, sizeof(ow));
           ss->font_set = os;
         }

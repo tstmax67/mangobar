@@ -92,6 +92,10 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     memcpy(dst->font_weight, s->font_weight, sizeof(dst->font_weight));
     dst->font_weight_set = true;
   }
+  if (s->font_size_set) {
+    dst->font_size = s->font_size;
+    dst->font_size_set = true;
+  }
   // A number clears an earlier match(), a match wins over an earlier number
   if (s->width_set || s->width_match)
     dst->width_match = s->width_match;
@@ -168,6 +172,8 @@ void style_mask(Style *dst, const Style *by) {
   }
   if (by->font_weight_set)
     dst->font_weight_set = false;
+  if (by->font_size_set)
+    dst->font_size_set = false;
   if (by->width_set || by->width_match)
     dst->width_match = 0;
   if (by->min_width_set || by->min_width_match)
@@ -437,20 +443,56 @@ static const char *css_weight_to_fc(const char *w) {
   return w;
 }
 
+// The font family comes from the config file (`fallback`); CSS only
+// overrides the global weight and size.
 const char *style_font_string(const StyleSheet *ss, const char *fallback) {
-  if (!ss->font_set || !ss->font_family[0])
+  if (!ss->font_set)
     return fallback;
-  static char buf[256];
-  const char *weight = ss->font_weight[0] ? ss->font_weight : "Regular";
-  double size = ss->font_size > 0 ? ss->font_size : 12;
-  // fcft format: family:style=Name:weight=fc-weight:size=N
-  // `style=` only matches a face literally named so (e.g. "Bold"), and is not
-  // applied to fallback fonts (such as a Nerd Font symbols font with only a
-  // Regular face). `weight=` is a real fontconfig weight, so fallback fonts
-  // are matched by weight and fontconfig can synthesize bold for them.
-  snprintf(buf, sizeof(buf), "%s:style=%s:weight=%s:size=%g", ss->font_family,
-           weight, css_weight_to_fc(weight), size);
-  return buf;
+  static char buf[256], tmp[256];
+  const char *src = fallback;
+  if (ss->font_weight[0]) {
+    style_font_with_weight(src, ss->font_weight, tmp, sizeof(tmp));
+    src = tmp;
+  }
+  if (ss->font_size > 0) {
+    style_font_with_size(src, ss->font_size, 1, buf, sizeof(buf));
+    src = buf;
+  }
+  return src;
+}
+
+void style_font_with_size(const char *base, double size, int scale, char *out,
+                          size_t outsz) {
+  if (!outsz)
+    return;
+  if (scale < 1)
+    scale = 1;
+  const char *colon = strchr(base, ':');
+  size_t famlen = colon ? (size_t)(colon - base) : strlen(base);
+  int n = snprintf(out, outsz, "%.*s", (int)famlen, base);
+  bool found = false;
+  const char *p = colon;
+  while (p && *p == ':') {
+    p++;
+    const char *e = strchr(p, ':');
+    size_t len = e ? (size_t)(e - p) : strlen(p);
+    if (len && n >= 0 && (size_t)n < outsz) {
+      int key = !strncmp(p, "size=", 5)        ? 5
+                : !strncmp(p, "pixelsize=", 10) ? 10
+                                                : 0;
+      if (key) {
+        double v = size > 0 ? size : atof(p + key);
+        n += snprintf(out + n, outsz - (size_t)n, ":%.*s%g", key, p,
+                      v * scale);
+        found = true;
+      } else {
+        n += snprintf(out + n, outsz - (size_t)n, ":%.*s", (int)len, p);
+      }
+    }
+    p = e;
+  }
+  if (!found && size > 0 && n >= 0 && (size_t)n < outsz)
+    snprintf(out + n, outsz - (size_t)n, ":size=%g", size * scale);
 }
 
 void style_font_with_weight(const char *base, const char *weight, char *out,

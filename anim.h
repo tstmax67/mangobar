@@ -33,6 +33,7 @@ typedef struct {
   TransitionList transition;
   AnimationSpec animation;
   char font_weight[24]; // "" = the bar's global weight
+  double font_size;     // 0 = the bar's global size
   bool keep_empty; // draw the box even when the text is empty
   // match(#module) references (1 + index into the style sheet's match ids, 0 =
   // none), see style.h. Never drawn: the bar copies the target's value in.

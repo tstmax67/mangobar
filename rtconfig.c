@@ -996,6 +996,11 @@ static int parse_object_into(cJSON *root, MangoConfig *cfg) {
   if ((v = cJSON_GetObjectItemCaseSensitive(root, "height")) &&
       cJSON_IsNumber(v))
     cfg->bar_height = v->valueint;
+  // Font: fontconfig name ("Family:style=Bold:size=12") or a font file path
+  // (starts with / ~ ./ or ends in .ttf/.otf/.ttc/.otc, optional ":size=N")
+  v = cJSON_GetObjectItemCaseSensitive(root, "font");
+  if (v && cJSON_IsString(v) && v->valuestring && *v->valuestring)
+    snprintf(cfg->font, sizeof(cfg->font), "%s", v->valuestring);
   if ((v = cJSON_GetObjectItemCaseSensitive(root, "buffer-scale")) &&
       cJSON_IsNumber(v) && v->valueint > 0)
     cfg->buffer_scale = v->valueint;

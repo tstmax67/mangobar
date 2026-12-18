@@ -2,6 +2,9 @@
 {
     "layer": "top",
     "height": 30,
+    // Font family set here using a fontconfig name or a font file path
+    // eg. "/usr/share/fonts/x.ttf", "~/.fonts/x.otf[:size=12]"
+    "font": "Maple Mono NF CN:style=Bold:size=24",
     "buffer-scale": 1,
     // "hot-reload-config": false,
     // "hot-reload-style": false,

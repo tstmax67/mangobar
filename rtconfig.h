@@ -131,7 +131,7 @@ typedef struct {
   int tag_count;
   int scroll_interval; // ms; 0 disables scroll debounce
   double smooth_scroll_threshold; // axis units per synthetic scroll step
-  char font[256]; // fallback font when CSS sets none
+  char font[256]; // bar font: fontconfig name or font file path (config only)
   char tag_names[MANGOBAR_MAX_TAGS][16];
   uint32_t pinned_tags; // bitmask of tags always shown
   char overview_label[64];

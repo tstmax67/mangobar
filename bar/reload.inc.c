@@ -199,11 +199,12 @@ static void reload_all(bool do_cfg, bool do_css) {
   }
 
   // 3. Load the new font.
-  char fb[sizeof(g_font_base)];
-  snprintf(fb, sizeof(fb), "%s", style_font_string(nss, base->font));
+  char fb[sizeof(g_font_base)], cfont[sizeof(g_cfg_font)];
+  font_spec_from_config(base->font, cfont, sizeof(cfont));
+  snprintf(fb, sizeof(fb), "%s", style_font_string(nss, cfont));
   struct fcft_font *nf = fcft_from_name(1, (const char *[]){fb}, NULL);
   if (!nf) {
-    snprintf(fb, sizeof(fb), "%s", base->font);
+    snprintf(fb, sizeof(fb), "%s", cfont);
     nf = fcft_from_name(1, (const char *[]){fb}, NULL);
   }
   if (!nf) {
@@ -250,6 +251,7 @@ static void reload_all(bool do_cfg, bool do_css) {
   font_cache_reset();
   font = nf;
   snprintf(g_font_base, sizeof(g_font_base), "%s", fb);
+  snprintf(g_cfg_font, sizeof(g_cfg_font), "%s", cfont);
   init_runtimes();
   fcft_destroy(old_font);
 

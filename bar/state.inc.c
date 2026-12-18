@@ -194,6 +194,7 @@ static struct fcft_font *font;
 static struct fcft_font *g_draw_font; // scale-adjusted font for drawing
 static uint32_t g_draw_scale = 1;
 static char g_font_base[256]; // effective font string used for scaling
+static char g_cfg_font[256];  // config font as a fontconfig pattern
 static bool running = true;
 
 static struct wl_seat *seat;

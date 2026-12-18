@@ -112,6 +112,8 @@ typedef struct {
     unsigned char anim_mask;
     char font_weight[24]; // per-rule font-weight; empty = inherit the global one
     bool font_weight_set;
+    double font_size; // per-module / per-container font-size (px); 0 = inherit
+    bool font_size_set;
     // match(#module): 1 + index into StyleSheet.match_ids, 0 = none. A match
     // is never stored as a number; it wins over a number set before it, and
     // a number set after it clears it. The other half of the property (the
@@ -251,6 +253,9 @@ void style_solid_bg(Style *s);
 // Build an fcft font string from CSS font settings.
 // Returns fallback when no font is set. Static buffer.
 const char *style_font_string(const StyleSheet *ss, const char *fallback);
+// Copy `base` with its size=/pixelsize= set to `size` (0 = keep) times `scale`.
+void style_font_with_size(const char *base, double size, int scale, char *out,
+                          size_t outsz);
 // Rewrite the style=/weight= parts of an fcft font name for another weight.
 void style_font_with_weight(const char *base, const char *weight, char *out,
                             size_t outsz);

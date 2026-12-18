@@ -591,7 +591,7 @@ static void draw_bar(Bar *bar) {
       if (tml > 0 && avail > (uint32_t)tml + extra)
         avail = (uint32_t)tml + extra;
       fit_text_width(text, fit_left[i], sizeof(fit_left[i]), avail, extra,
-                     scratch[i].st->font_weight);
+                     scratch[i].st->font_weight, scratch[i].st->font_size);
       text = fit_left[i];
     }
     ModuleEntry me = scratch[i];
@@ -663,7 +663,7 @@ static void draw_bar(Bar *bar) {
         if (tml > 0 && ta > (uint32_t)tml + extra)
           ta = (uint32_t)tml + extra;
         fit_text_width(text, fit_center[i], sizeof(fit_center[i]), ta, extra,
-                       center_ents[i].st->font_weight);
+                       center_ents[i].st->font_weight, center_ents[i].st->font_size);
         text = fit_center[i];
       }
       ModuleEntry me = center_ents[i];

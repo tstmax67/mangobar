@@ -2,13 +2,14 @@
 // `extra` is the module's horizontal padding + margins: the text plus that
 // amount must fit inside `avail` so the whole module box stays within bounds.
 static void fit_text_width(const char *text, char *out, size_t outsz,
-                           uint32_t avail, uint32_t extra, const char *weight) {
+                           uint32_t avail, uint32_t extra, const char *weight,
+                           double fsize) {
   char tmp[256];
   int maxc = 256;
   while (maxc > 0) {
     truncate_utf8_string(tmp, text, sizeof(tmp), maxc);
     int32_t mn, mx;
-    uint32_t tw = text_metrics_w(weight, tmp, &mn, &mx);
+    uint32_t tw = text_metrics_w(weight, fsize, tmp, &mn, &mx);
     if (tw + extra <= avail || maxc <= 1) {
       snprintf(out, outsz, "%s", tmp);
       return;
@@ -117,7 +118,7 @@ static void match_fit_text(ModuleEntry *ents, int n, char (*texts)[256],
       continue;
     char *dst = texts[(*text_n)++];
     fit_text_width(e->text, dst, 256, (uint32_t)e->st->width, 0,
-                   e->st->font_weight);
+                   e->st->font_weight, e->st->font_size);
     e->text = dst;
   }
 }
@@ -132,7 +133,7 @@ static uint32_t module_entry_width(const ModuleEntry *e) {
   if (!e->text || (!*e->text && !e->st->keep_empty))
     return 0;
   int32_t mn, mx;
-  uint32_t tw = text_metrics_w(e->st->font_weight, e->text, &mn, &mx);
+  uint32_t tw = text_metrics_w(e->st->font_weight, e->st->font_size, e->text, &mn, &mx);
   return module_outer_w(e->st, module_content_w(e->st, tw));
 }
 
@@ -148,7 +149,7 @@ static uint32_t module_entry_content(const ModuleEntry *e) {
   if (!e->text || (!*e->text && !e->st->keep_empty))
     return 0;
   int32_t mn, mx;
-  uint32_t tw = text_metrics_w(e->st->font_weight, e->text, &mn, &mx);
+  uint32_t tw = text_metrics_w(e->st->font_weight, e->st->font_size, e->text, &mn, &mx);
   return (uint32_t)module_content_w(e->st, tw);
 }
 

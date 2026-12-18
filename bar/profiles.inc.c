@@ -48,6 +48,8 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
     ms->animation = s.animation;
   if (s.font_weight_set)
     snprintf(ms->font_weight, sizeof(ms->font_weight), "%s", s.font_weight);
+  if (s.font_size_set)
+    ms->font_size = s.font_size;
   // match(#module): a number clears it (the number is also the value a
   // failed match keeps), a match wins over a number set before it.
   if (s.width_set || s.width_match)

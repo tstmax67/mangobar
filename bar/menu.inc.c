@@ -205,8 +205,8 @@ static PangoFontDescription *build_menu_font(void) {
   char fam[256] = "Sans";
   int size = 12;
   bool bold = false;
-  const char *p = g_style_sheet.font_family[0] ? g_style_sheet.font_family
-                                               : g_config_set.profiles[0].config.font;
+  const char *p = g_cfg_font[0] ? g_cfg_font
+                                : g_config_set.profiles[0].config.font;
   const char *colon = strchr(p, ':');
   if (colon) {
     size_t n = (size_t)(colon - p);

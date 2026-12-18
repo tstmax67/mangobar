@@ -222,12 +222,13 @@ int main(int argc, char **argv) {
 
   // The font is shared across outputs; fall back to the first profile's font.
   fcft_init(FCFT_LOG_COLORIZE_AUTO, 0, FCFT_LOG_CLASS_ERROR);
+  font_spec_from_config(base->font, g_cfg_font, sizeof(g_cfg_font));
   snprintf(g_font_base, sizeof(g_font_base), "%s",
-           style_font_string(&g_style_sheet, base->font));
+           style_font_string(&g_style_sheet, g_cfg_font));
   font = fcft_from_name(1, (const char *[]){g_font_base}, NULL);
   if (!font) {
-    // Fall back to the config font if the CSS font fails
-    snprintf(g_font_base, sizeof(g_font_base), "%s", base->font);
+    // Fall back to the config font if the CSS size / weight fails
+    snprintf(g_font_base, sizeof(g_font_base), "%s", g_cfg_font);
     font = fcft_from_name(1, (const char *[]){g_font_base}, NULL);
   }
   if (!font) {
