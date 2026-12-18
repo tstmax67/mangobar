@@ -19,6 +19,7 @@ description: Style mangobar modules using its supported CSS subset.
 | `text-align` | `left`, `center` or `right`: where text sits when the box is wider than the text. Default: centered for tags/layout, left for others. Tooltips: also aligns wrapped/multi-line text (default centered box) |
 | `max-width` | Maximum module width; longer text is cut with `...` (tooltips wrap instead). Includes padding and margins, like `min-width` |
 | `font-size` | Per module (`#clock { font-size: 14px }`) and per container (`#modules-left *`, `#modules-left > *`). Set on `*` it is the default size. The font family is set in the config file (`font`), not in CSS |
+| `gap` | Space in px between the children of a container (`#modules-left`, `#modules-center`, `#modules-right`) or of the `#workspaces` group (between tag buttons). |
 | `font-weight` | Per module (`#layout { font-weight: bold }` leaves `#tags` alone). Set on `*` or `#bar` it is the default for every module; `#menu` and `#tooltip` have their own |
 
 ## Containers: `#modules-left`, `#modules-center`, `#modules-right`

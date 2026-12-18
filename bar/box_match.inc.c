@@ -91,6 +91,8 @@ static int build_box(Bar *bar, int k, const int *order, int count,
                                MAX_MODULE_ENTRIES - 2, texts, names, text_n,
                                name_n);
   g_box = -1;
+  if (g_rt->st_box[k].gap > 0)
+    apply_gap(ents, 1, n + 1, g_rt->st_box[k].gap);
   uint32_t w = 0;
   for (int i = 1; i <= n; i++)
     w += module_entry_width(&ents[i]);
@@ -123,7 +125,7 @@ static void match_fit_text(ModuleEntry *ents, int n, char (*texts)[256],
   }
 }
 
-static uint32_t module_entry_width(const ModuleEntry *e) {
+static uint32_t module_entry_base_width(const ModuleEntry *e) {
   if (e->cut)
     return 0;
   if (e->grp)
@@ -135,6 +137,28 @@ static uint32_t module_entry_width(const ModuleEntry *e) {
   int32_t mn, mx;
   uint32_t tw = text_metrics_w(e->st->font_weight, e->st->font_size, e->text, &mn, &mx);
   return module_outer_w(e->st, module_content_w(e->st, tw));
+}
+
+static uint32_t module_entry_width(const ModuleEntry *e) {
+  return e->cut ? 0 : module_entry_base_width(e) + e->gap_after;
+}
+
+// Set the gap between the visible children of ents[lo..hi). A tag group
+// (grp 1..2) is one child; the gap goes after its end spacer.
+static void apply_gap(ModuleEntry *ents, int lo, int hi, int gap) {
+  int last = -1; // last entry of the previous visible child
+  for (int j = lo; j < hi;) {
+    int end = j;
+    if (ents[j].grp == 1)
+      while (end + 1 < hi && ents[end].grp != 2)
+        end++;
+    if (module_entry_base_width(&ents[j]) || ents[j].grp) {
+      if (last >= 0)
+        ents[last].gap_after = (uint32_t)gap;
+      last = end;
+    }
+    j = end + 1;
+  }
 }
 
 // Content width (what width / min-width match() copies): `width` if set, else

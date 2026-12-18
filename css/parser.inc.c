@@ -206,6 +206,10 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
   } else if (strcmp(prop, "margin-right") == 0) {
     st->margin_right = parse_int(val);
     st->margin_right_set = true;
+  } else if (strcmp(prop, "gap") == 0) {
+    int g = parse_int(val);
+    st->gap = g < 0 ? 0 : g;
+    st->gap_set = true;
   } else if (strcmp(prop, "font-size") == 0) {
     double v = atof(val);
     if (v > 0) {

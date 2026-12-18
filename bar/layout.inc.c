@@ -313,6 +313,7 @@ typedef struct {
   uint32_t grp_w;  // advance width of a group spacer
   uint32_t grp_bw; // begin spacer: total width of the tag buttons
   uint32_t grp_cw; // begin spacer: content width of the group
+  uint32_t gap_after; // space to the next sibling (container / group gap)
   bool cut;        // does not fit its container's width / max-width
   int tray_icon_size;
   // State names that apply to this entry (e.g. "disconnected"), so that

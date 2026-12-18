@@ -78,6 +78,7 @@ typedef struct {
     int padding_bottom;
     int margin_left;
     int margin_right;
+    int gap; // space between children (containers, #workspaces)
     int radius; // corner radius; -1 = pill, >=0 explicit (0 = square)
     int min_width; // minimum module width
     int max_width; // maximum content width (text is ellipsized); 0 = none, -1 = explicit 0
@@ -92,6 +93,7 @@ typedef struct {
     bool padding_bottom_set;
     bool margin_left_set;
     bool margin_right_set;
+    bool gap_set;
     bool radius_set;
     bool min_width_set;
     bool max_width_set;

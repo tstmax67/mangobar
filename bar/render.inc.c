@@ -604,7 +604,7 @@ static void draw_bar(Bar *bar) {
     laid[laid_n].e = me;
     laid[laid_n].g = g;
     laid_n++;
-    x = g.end;
+    x = g.end + me.gap_after;
   }
   uint32_t left_end = x;
 
@@ -676,7 +676,7 @@ static void draw_bar(Bar *bar) {
       laid[laid_n].e = me;
       laid[laid_n].g = g;
       laid_n++;
-      cx = g.end;
+      cx = g.end + me.gap_after;
     }
   }
 
@@ -694,7 +694,7 @@ static void draw_bar(Bar *bar) {
     laid[laid_n].e = me;
     laid[laid_n].g = g;
     laid_n++;
-    cur_x = g.end;
+    cur_x = g.end + me.gap_after;
   }
 
   DirtyList dmg = {0};

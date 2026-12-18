@@ -55,6 +55,8 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->margin_left = s->margin_left;
   if (s->margin_right_set)
     dst->margin_right = s->margin_right;
+  if (s->gap_set)
+    dst->gap = s->gap;
   if (s->radius_set)
     dst->radius = s->radius;
   if (s->min_width_set)
@@ -119,6 +121,7 @@ static void apply_rule(Style *dst, const StyleRule *r) {
   dst->padding_bottom_set |= s->padding_bottom_set;
   dst->margin_left_set |= s->margin_left_set;
   dst->margin_right_set |= s->margin_right_set;
+  dst->gap_set |= s->gap_set;
   dst->radius_set |= s->radius_set;
   dst->min_width_set |= s->min_width_set;
   dst->max_width_set |= s->max_width_set;

@@ -24,6 +24,8 @@ static void apply_css_resolved(ModuleStyle *ms, Style s) {
     ms->margin_l = s.margin_left;
   if (s.margin_right_set)
     ms->margin_r = s.margin_right;
+  if (s.gap_set)
+    ms->gap = s.gap;
   if (s.radius_set)
     ms->radius = s.radius;
   if (s.min_width_set)

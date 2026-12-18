@@ -20,6 +20,7 @@ typedef struct {
   int gradient_dir; // 0=to bottom 1=to top 2=to left 3=to right
   int pad_l, pad_r;
   int margin_l, margin_r;
+  int gap; // space between children (containers, #workspaces)
   int radius; // -1=pill, >=0 explicit radius (0=square)
   int min_width; // minimum content width (no padding / margins)
   int outer_min; // minimum outer width (tag / layout buttons), not animated
