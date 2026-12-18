@@ -113,7 +113,8 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     int ml = module_max_length(me->module);
     if (ml > 0)
       truncate_text_to_width((char *)me->text, me->text, 256, (uint32_t)ml,
-                             me->st->font_weight, me->st->font_size);
+                             me->st->font_weight, me->st->font_size,
+                             module_ellipsis(me->module));
     return n;
   }
 
@@ -393,14 +394,15 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     int ml = module_max_length(ents[i].module);
     if (ml > 0)
       truncate_text_to_width((char *)ents[i].text, ents[i].text, 256,
-                             (uint32_t)ml, ents[i].st->font_weight, ents[i].st->font_size);
+                             (uint32_t)ml, ents[i].st->font_weight, ents[i].st->font_size,
+                             module_ellipsis(ents[i].module));
   }
   return n;
 }
 
 static void fit_text_width(const char *text, char *out, size_t outsz,
                            uint32_t avail, uint32_t extra, const char *weight,
-                           double fsize);
+                           double fsize, const char *ellipsis);
 
 // Threshold class for `value`, or NULL. `lowest` picks the lowest threshold
 // >= value (battery), otherwise the highest threshold <= value.
@@ -552,7 +554,8 @@ static int build_module_entries(Bar *bar, const int *order, int count,
         continue;
       char *dst = texts[(*text_n)++];
       fit_text_width(e->text, dst, 256, (uint32_t)limit, 0,
-                     e->st->font_weight, e->st->font_size);
+                     e->st->font_weight, e->st->font_size,
+                     module_ellipsis(e->module));
       e->text = dst;
     }
   }

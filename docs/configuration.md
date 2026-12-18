@@ -22,6 +22,7 @@ profile syntax and examples.
 | `font` | string | `Maple Mono NF CN:style=Bold:size=24` | Font family: a fontconfig name, or a font file path (starts with `/`, `~` or `./`, or ends in `.ttf`/`.otf`; optional `:size=N`). The only place the family is set: `font-family` is not accepted in CSS |
 | `buffer-scale` | int | `1` | HiDPI multiplier on top of the output's Wayland scale; leave `1` to follow the display scale automatically |
 | `css` / `style` | string | — | Path to the CSS style file (overrides the default location) |
+| `ellipsis` | string | `...` | Marker for text cut by `max-length` / CSS `max-width` / CSS `width`; `""` cuts without a marker (see [`ellipsis`](#ellipsis)) |
 | `scroll-interval` | int (ms) | `0` | Debounce window for scroll actions (see below) |
 | `smooth-scrolling-threshold` | float | `5.0` | Pointer-axis distance that produces one synthetic scroll step |
 | `sys-interval` | int (s) | `2` | Default refresh interval for polled modules (`cpu`, `memory`, `network`, `battery`, `clock`) |
@@ -53,7 +54,8 @@ Every module accepts the following options:
 | --- | --- | --- | --- |
 | `format` | string | module-specific | Display format; see each module page for placeholders |
 | `format-alt` | string | — | Alternate format; a left click toggles between the two |
-| `max-length` | int (px) | `0` (unlimited) | Maximum rendered text width in pixels; longer text is truncated with `...` |
+| `max-length` | int (px) | `0` (unlimited) | Maximum rendered text width in pixels; longer text is cut and marked with the `ellipsis` |
+| `ellipsis` | string | global value | Marker appended to text cut by `max-length` or CSS `width`/`max-width`; overrides the global `ellipsis` |
 | `scroll-interval` | int (ms) | global value | Per-module scroll debounce override |
 | `smooth-scrolling-threshold` | float | global value | Per-module smooth-scroll threshold override |
 | `on-click` | string | — | Command run on left click |
@@ -67,12 +69,28 @@ See [Module actions](#module-actions) for the command syntax.
 ### `max-length`
 
 `max-length` limits the **rendered pixel width** of the module text
-(`0` = unlimited). Truncated text gets a `...` suffix.
+(`0` = unlimited). Truncated text gets the configured [`ellipsis`](#ellipsis) suffix (`...` by default).
 
 ```jsonc
 "window": {
     "format": "{}",
     "max-length": 300
+}
+```
+
+### `ellipsis`
+
+String used to mark text that is cut to fit `max-length` (or a CSS `width` /
+`max-width`). It can be set at the top level for every module and overridden
+per module. The default is `...`; an empty string cuts the text without any
+marker. The marker's width counts towards the limit.
+
+```jsonc
+{
+    "ellipsis": "…",
+    "window": { "max-length": 300 },
+    "mpd": { "max-length": 200, "ellipsis": " >" },
+    "clock": { "ellipsis": "" }
 }
 ```
 

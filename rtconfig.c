@@ -588,6 +588,23 @@ static void parse_module_configs(cJSON *root) {
     }
   }
 
+  // Per-module ellipsis: string used to mark text cut by max-length /
+  // max-width ("" = cut without a marker)
+  parse_target->ellipsis_count = 0;
+  cJSON_ArrayForEach(child, root) {
+    if (!cJSON_IsObject(child) || !child->string)
+      continue;
+    cJSON *el = cJSON_GetObjectItemCaseSensitive(child, "ellipsis");
+    if (!cJSON_IsString(el))
+      continue;
+    const char *iname = module_internal_name(child->string);
+    if (iname && parse_target->ellipsis_count < MANGOBAR_MAX_LENS) {
+      MangoEllipsis *me = &parse_target->ellipses[parse_target->ellipsis_count++];
+      snprintf(me->module, sizeof(me->module), "%.31s", iname);
+      cfg_set(me->text, sizeof(me->text), el->valuestring);
+    }
+  }
+
   // Custom modules live under custom/<name> keys
   cJSON_ArrayForEach(child, root) {
     if (!cJSON_IsObject(child) || !child->string)
@@ -940,6 +957,7 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->radius_default = 0;
   cfg->layer = 2; // TOP
   cfg->max_title_len = 50;
+  snprintf(cfg->ellipsis, sizeof(cfg->ellipsis), "%s", "...");
   cfg->sys_interval = 2;
   cfg->cpu_interval = 0; // fall back to sys_interval
   cfg->mem_interval = 0;
@@ -1082,6 +1100,8 @@ static int parse_object_into(cJSON *root, MangoConfig *cfg) {
   v = cJSON_GetObjectItemCaseSensitive(root, "font");
   if (v && cJSON_IsString(v) && v->valuestring && *v->valuestring)
     snprintf(cfg->font, sizeof(cfg->font), "%s", v->valuestring);
+  // Global ellipsis: what replaces text that does not fit ("" = none)
+  cfg_str(root, "ellipsis", cfg->ellipsis, sizeof(cfg->ellipsis));
   if ((v = cJSON_GetObjectItemCaseSensitive(root, "buffer-scale")) &&
       cJSON_IsNumber(v) && v->valueint > 0)
     cfg->buffer_scale = v->valueint;

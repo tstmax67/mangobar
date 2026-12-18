@@ -334,14 +334,24 @@ static int module_max_length(const char *module) {
   return 0;
 }
 
-// Truncate text so its rendered width (with "...") is at most max_px.
+// Cut marker for a module: its own "ellipsis" or else the global one.
+static const char *module_ellipsis(const char *module) {
+  if (module)
+    for (int i = 0; i < g_cfg.ellipsis_count; i++)
+      if (strcmp(g_cfg.ellipses[i].module, module) == 0)
+        return g_cfg.ellipses[i].text;
+  return g_cfg.ellipsis;
+}
+
+// Truncate text so its rendered width (with the ellipsis) is at most max_px.
 static void truncate_text_to_width(char *dest, const char *src,
                                    size_t dest_size, uint32_t max_px,
-                                   const char *weight, double fsize) {
+                                   const char *weight, double fsize,
+                                   const char *ellipsis) {
   char tmp[256];
   int maxc = 256;
   while (maxc > 0) {
-    truncate_utf8_string(tmp, src, sizeof(tmp), maxc);
+    truncate_utf8_string(tmp, src, sizeof(tmp), maxc, ellipsis);
     int32_t mn, mx;
     uint32_t tw = text_metrics_w(weight, fsize, tmp, &mn, &mx);
     if (tw <= max_px || maxc <= 1) {

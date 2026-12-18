@@ -110,8 +110,13 @@ static uint32_t utf8_decode(uint32_t *state, uint32_t *codep, uint8_t byte) {
   return 1;
 }
 
+// Copy at most max_chars UTF-8 characters of src; when src is longer, append
+// `ellipsis` (NULL = "..."; "" = plain cut).
 static void truncate_utf8_string(char *dest, const char *src, size_t dest_size,
-                                 int max_chars) {
+                                 int max_chars, const char *ellipsis) {
+  if (!ellipsis)
+    ellipsis = "...";
+  size_t ellen = strlen(ellipsis);
   if (!src || !dest || dest_size == 0)
     return;
   if (max_chars <= 0) {
@@ -121,13 +126,13 @@ static void truncate_utf8_string(char *dest, const char *src, size_t dest_size,
   uint32_t state = 0, codepoint = 0;
   int chars = 0;
   size_t i = 0, last_valid_len = 0;
-  while (src[i] && i < dest_size - 4) {
+  while (src[i] && i + ellen + 1 < dest_size) {
     dest[i] = src[i];
     if (utf8_decode(&state, &codepoint, (uint8_t)src[i]) == 0) {
       chars++;
       last_valid_len = i + 1;
       if (chars == max_chars && src[i + 1] != '\0') {
-        strcpy(dest + last_valid_len, "...");
+        memcpy(dest + last_valid_len, ellipsis, ellen + 1);
         return;
       }
     }

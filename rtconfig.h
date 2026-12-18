@@ -125,6 +125,11 @@ typedef struct {
 } MangoMaxLen;
 
 typedef struct {
+  char module[32]; /* internal module name */
+  char text[16];   /* cut marker; may be empty (hard cut) */
+} MangoEllipsis;
+
+typedef struct {
   int bar_height;
   int buffer_scale;
   int radius_default;
@@ -218,6 +223,9 @@ typedef struct {
   int tooltip_count;
   MangoMaxLen max_lens[MANGOBAR_MAX_LENS];
   int max_len_count;
+  char ellipsis[16]; // global cut marker for over-long text (default "...")
+  MangoEllipsis ellipses[MANGOBAR_MAX_LENS]; // per-module overrides
+  int ellipsis_count;
   char css_path[512];
   bool hot_reload_config;
   bool hot_reload_style;

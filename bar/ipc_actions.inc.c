@@ -28,7 +28,7 @@ static void update_bar_json(Bar *bar, cJSON *json) {
     const char *appid_str = (a && cJSON_IsString(a)) ? a->valuestring : "";
     // Keep the full title; pixel limits are applied when the module text is
     // built and drawn (truncate_utf8_string only guards the buffer boundary).
-    truncate_utf8_string(bar->title, title_str, sizeof(bar->title), 250);
+    truncate_utf8_string(bar->title, title_str, sizeof(bar->title), 250, "...");
     snprintf(bar->appid, sizeof(bar->appid), "%s", appid_str);
   } else {
     bar->title[0] = '\0';
