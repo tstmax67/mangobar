@@ -307,14 +307,22 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     ModuleStyle *w = &rt->st_workspaces;
     w->keep_empty = true;
     // Module-only: global "*" defaults must not leak into the group box.
-    apply_css_resolved(w, style_resolve_module_only(&g_style_sheet,
-                                                    "workspaces", NULL));
+    Style ws_star = style_resolve_star(&g_style_sheet, STAR_BOX);
+    Style ws_own =
+        style_resolve_module_only(&g_style_sheet, "workspaces", NULL);
+    apply_css_resolved(w, style_overlay(&ws_star, &ws_own));
     rt->ws_group = w->bg.alpha || w->bg_gradient || w->pad_l || w->pad_r ||
                    w->margin_l || w->margin_r || w->width > 0 ||
                    w->min_width > 0 || w->width_match || w->min_width_match ||
                    w->pad_l_match || w->pad_r_match;
     for (int i = 0; i < 4 && !rt->ws_group; i++)
       rt->ws_group = w->border_w[i] > 0;
+    // "#modules-<side> #workspaces" / "#modules-<side> > #workspaces"
+    for (int k = 0; k < 3; k++) {
+      Style sc = style_resolve_scoped(&g_style_sheet, box_ids[k],
+                                      "workspaces", NULL);
+      rt->ws_gap[k] = sc.gap_set ? sc.gap : w->gap;
+    }
   }
   for (int k = 0; k < 3; k++) {
     // "#bar *", then "#modules-<side>": "*" defaults do not apply to
@@ -322,7 +330,10 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     Style bs = style_resolve_box(&g_style_sheet, box_ids[k]);
     apply_css_resolved(&rt->st_box[k], bs);
     rt->st_box[k].keep_empty = true;
-    if (style_has_bar_star(&g_style_sheet))
+    if (style_has_bar_star(&g_style_sheet) || bs.background_set ||
+        bs.image_set || bs.border_w_set || bs.padding_left_set ||
+        bs.padding_right_set || bs.margin_left_set || bs.margin_right_set ||
+        bs.width_set || bs.min_width_set || bs.max_width_set)
       rt->box_on[k] = true;
     for (int i = 0; i < g_style_sheet.rule_count; i++)
       if (!g_style_sheet.rules[i].parent[0] &&
@@ -331,9 +342,13 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   }
   apply_css(&rt->st_separator, "separator", NULL);
   apply_css(&rt->st_tray, "tray", NULL);
-  // No "*" defaults for #bar: only its own rules apply.
+  // #bar takes only background / border / radius / margin from "*".
   {
-    Style bs = style_resolve_module_only(&g_style_sheet, "bar", NULL);
+    Style bstar = style_resolve_star(&g_style_sheet,
+                                     STAR_BG | STAR_BORDER | STAR_RADIUS |
+                                         STAR_MARGIN);
+    Style bown = style_resolve_module_only(&g_style_sheet, "bar", NULL);
+    Style bs = style_overlay(&bstar, &bown);
     Style bss = style_resolve_module_only(&g_style_sheet, "bar", "sel");
     bs.color_set = bss.color_set = false;
     apply_css_resolved(&rt->st_bar, bs);
@@ -379,7 +394,12 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
         match_resolve_static(rt, &rt->st_custom[i], true, 0);
   }
 
-  Style bar_s = style_resolve_module_only(&g_style_sheet, "bar", NULL);
+  Style bar_s;
+  {
+    Style bstar = style_resolve_star(&g_style_sheet, STAR_MARGIN);
+    Style bown = style_resolve_module_only(&g_style_sheet, "bar", NULL);
+    bar_s = style_overlay(&bstar, &bown);
+  }
   rt->bar_top = 0;
   rt->bar_left = bar_s.margin_left_set ? (uint32_t)bar_s.margin_left : 0;
   rt->bar_right = bar_s.margin_right_set ? (uint32_t)bar_s.margin_right : 0;

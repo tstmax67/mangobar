@@ -23,6 +23,7 @@ typedef struct {
   ModuleStyle st_custom[MANGOBAR_MAX_CUSTOM];
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
   ModuleStyle st_workspaces; // whole tag group (#workspaces)
+  int ws_gap[3]; // #workspaces gap per container ("#modules-left #workspaces")
   ModuleStyle st_box[3]; // #modules-left / -center / -right
   bool box_on[3]; // has rules
   ModuleStyle st_tags_base;  // plain #tags rule: what match(#tags) refers to

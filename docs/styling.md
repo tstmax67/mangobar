@@ -31,7 +31,7 @@ description: Style mangobar modules using its supported CSS subset.
 Each is a box around that section's modules (no box without rules or visible
 modules). Background, border, padding, margin, width, etc. apply to the box only
 and are drawn behind the modules. Nothing is inherited by the modules inside.
-`*` does not style containers.
+`*` reaches containers with the properties they support (gap, background, border, border-radius, padding, margin, width / min / max-width, transition, animation); `#bar *` and `#modules-*` rules override it. `#bar` takes background, border, radius and margin from `*`, `#tooltip` takes color, background, border, radius, padding, width, text-align, and `#workspaces` takes the container set.
 `#bar *` is the default style of all three containers: it is applied to each of
 them before its own `#modules-*` rule, and every container gets a box (when it
 shows modules). It does **not** style the modules inside. To set a default for

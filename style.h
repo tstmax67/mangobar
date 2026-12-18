@@ -212,6 +212,15 @@ Style style_resolve_container_state(const StyleSheet *ss,
 // "-right"): "#bar *", then the "#<container>" rules. "*" does not apply.
 Style style_resolve_box(const StyleSheet *ss, const char *container);
 
+// Properties a selector takes from "*" (style_resolve_star).
+enum { STAR_GAP = 1, STAR_COLOR = 2, STAR_BG = 4, STAR_BORDER = 8,
+       STAR_RADIUS = 16, STAR_PAD = 32, STAR_MARGIN = 64, STAR_SIZE = 128,
+       STAR_ALIGN = 256, STAR_MOTION = 512 };
+// Everything a container / #workspaces group box can use.
+#define STAR_BOX (STAR_GAP | STAR_BG | STAR_BORDER | STAR_RADIUS | STAR_PAD | \
+                  STAR_MARGIN | STAR_SIZE | STAR_MOTION)
+Style style_resolve_star(const StyleSheet *ss, unsigned caps);
+
 // True when the sheet has a "#bar *" rule (every container gets a box).
 bool style_has_bar_star(const StyleSheet *ss);
 

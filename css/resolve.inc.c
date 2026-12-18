@@ -33,8 +33,12 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->bg_gradient = s->bg_gradient;
     dst->image_set = true;
   }
-  if (s->border_color_set)
+  if (s->border_color_set) {
     dst->border_color = s->border_color;
+    // a later plain border-color beats per-side colors set before it
+    if (!s->border_c_set)
+      dst->border_c_set = 0;
+  }
   for (int i = 0; i < 4; i++) {
     if (s->border_w_set & (1u << i))
       dst->border_w[i] = s->border_w[i];
@@ -157,6 +161,8 @@ void style_mask(Style *dst, const Style *by) {
     dst->margin_left_set = false;
   if (by->margin_right_set)
     dst->margin_right_set = false;
+  if (by->gap_set)
+    dst->gap_set = false;
   if (by->radius_set)
     dst->radius_set = false;
   if (by->min_width_set)
@@ -351,10 +357,85 @@ bool style_has_bar_star(const StyleSheet *ss) {
   return false;
 }
 
-// "#bar *" (state-less: containers have no states), then the container's own
-// "#modules-<side>" rules. "*" does not apply.
+// The state-less "*" rules, reduced to the properties a target supports
+// (STAR_* bits): "*" reaches every selector, but each one only takes what it
+// can use.
+Style style_resolve_star(const StyleSheet *ss, unsigned caps) {
+  Style all = {0}, s = {0};
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (!r->parent[0] && strcmp(r->module, "*") == 0 && r->state[0] == '\0')
+      apply_rule(&all, r);
+  }
+  if (caps & STAR_GAP) {
+    s.gap = all.gap;
+    s.gap_set = all.gap_set;
+  }
+  if (caps & STAR_COLOR) {
+    s.color = all.color;
+    s.color_set = all.color_set;
+  }
+  if (caps & STAR_BG) {
+    s.background = all.background;
+    s.background_set = all.background_set;
+    s.gradient_start = all.gradient_start;
+    s.gradient_end = all.gradient_end;
+    s.gradient_dir = all.gradient_dir;
+    s.grad_in1 = all.grad_in1;
+    s.grad_in2 = all.grad_in2;
+    s.bg_gradient = all.bg_gradient;
+    s.image_set = all.image_set;
+  }
+  if (caps & STAR_BORDER) {
+    s.border_color = all.border_color;
+    s.border_color_set = all.border_color_set;
+    memcpy(s.border_w, all.border_w, sizeof(s.border_w));
+    memcpy(s.border_c, all.border_c, sizeof(s.border_c));
+    s.border_w_set = all.border_w_set;
+    s.border_c_set = all.border_c_set;
+  }
+  if (caps & STAR_RADIUS) {
+    s.radius = all.radius;
+    s.radius_set = all.radius_set;
+  }
+  if (caps & STAR_PAD) {
+    s.padding_left = all.padding_left;
+    s.padding_right = all.padding_right;
+    s.padding_left_set = all.padding_left_set;
+    s.padding_right_set = all.padding_right_set;
+  }
+  if (caps & STAR_MARGIN) {
+    s.margin_left = all.margin_left;
+    s.margin_right = all.margin_right;
+    s.margin_left_set = all.margin_left_set;
+    s.margin_right_set = all.margin_right_set;
+  }
+  if (caps & STAR_SIZE) {
+    s.width = all.width;
+    s.min_width = all.min_width;
+    s.max_width = all.max_width;
+    s.width_set = all.width_set;
+    s.min_width_set = all.min_width_set;
+    s.max_width_set = all.max_width_set;
+  }
+  if (caps & STAR_ALIGN) {
+    s.text_align = all.text_align;
+    s.text_align_set = all.text_align_set;
+  }
+  if (caps & STAR_MOTION) {
+    s.transition = all.transition;
+    s.transition_set = all.transition_set;
+    s.animation = all.animation;
+    s.animation_set = all.animation_set;
+    s.anim_mask = all.anim_mask;
+  }
+  return s;
+}
+
+// "*" (box properties), "#bar *" (state-less: containers have no states), then the
+// container's own "#modules-<side>" rules.
 Style style_resolve_box(const StyleSheet *ss, const char *container) {
-  Style s = {0};
+  Style s = style_resolve_star(ss, STAR_BOX);
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
     if (r->parent[0] && strcmp(r->parent, "bar") == 0 &&

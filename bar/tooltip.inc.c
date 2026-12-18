@@ -207,7 +207,10 @@ static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
 // Tooltip style, per property: #tooltip, then "#<module> #tooltip", then the
 // built-in defaults.
 static Style tooltip_style(void) {
-  Style base = {0};
+  Style base = style_resolve_star(&g_style_sheet,
+                                  STAR_COLOR | STAR_BG | STAR_BORDER |
+                                      STAR_RADIUS | STAR_PAD | STAR_SIZE |
+                                      STAR_ALIGN);
   Style tt = style_resolve_module_only(&g_style_sheet, "tooltip", "");
   Style st = style_overlay(&base, &tt);
   // Per-module: "#cpu #tooltip" / "#cpu > #tooltip" (tags also answers to

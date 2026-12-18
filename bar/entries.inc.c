@@ -4,9 +4,10 @@ static EntryGeom layout_group_entry(const ModuleEntry *e, uint32_t x) {
                      .paint = x};
 }
 
+static int g_box; // container being built (see below)
 static uint32_t module_entry_width(const ModuleEntry *e);
 static uint32_t module_entry_base_width(const ModuleEntry *e);
-static void apply_gap(ModuleEntry *ents, int lo, int hi, int gap);
+static void apply_gap(ModuleEntry *ents, int lo, int hi, int gap, bool unit);
 
 // Size the tag group around its buttons: group margin + padding on each side,
 // plus whatever a fixed width / min-width asks for on top (split evenly into
@@ -66,12 +67,13 @@ static int append_tag_entries(const Bar *bar, ModuleEntry *ents, int max) {
     ents[n++] = (ModuleEntry){.text = g_cfg.tag_names[i], .st = st,
                               .module = "tags", .tag = i};
   }
+  int wsgap = g_box >= 0 ? g_rt->ws_gap[g_box] : g_rt->st_workspaces.gap;
+  if (wsgap > 0)
+    apply_gap(ents, first + (grp ? 1 : 0), n, wsgap, false);
   if (grp) {
     if (n == first + 1) {
       n = first; // no visible tags: no group box
     } else {
-      if (g_rt->st_workspaces.gap > 0)
-        apply_gap(ents, first + 1, n, g_rt->st_workspaces.gap);
       uint32_t bw = 0;
       for (int k = first + 1; k < n; k++)
         bw += module_entry_width(&ents[k]);

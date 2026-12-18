@@ -85,6 +85,8 @@ static int build_box(Bar *bar, int k, const int *order, int count,
     int n0 = build_module_entries(bar, order, count, ents, MAX_MODULE_ENTRIES,
                                   texts, names, text_n, name_n);
     g_box = -1;
+    if (g_rt->st_box[k].gap > 0)
+      apply_gap(ents, 0, n0, g_rt->st_box[k].gap, true);
     return n0;
   }
   int n = build_module_entries(bar, order, count, ents + 1,
@@ -92,7 +94,7 @@ static int build_box(Bar *bar, int k, const int *order, int count,
                                name_n);
   g_box = -1;
   if (g_rt->st_box[k].gap > 0)
-    apply_gap(ents, 1, n + 1, g_rt->st_box[k].gap);
+    apply_gap(ents, 1, n + 1, g_rt->st_box[k].gap, true);
   uint32_t w = 0;
   for (int i = 1; i <= n; i++)
     w += module_entry_width(&ents[i]);
@@ -145,13 +147,16 @@ static uint32_t module_entry_width(const ModuleEntry *e) {
 
 // Set the gap between the visible children of ents[lo..hi). A tag group
 // (grp 1..2) is one child; the gap goes after its end spacer.
-static void apply_gap(ModuleEntry *ents, int lo, int hi, int gap) {
+static void apply_gap(ModuleEntry *ents, int lo, int hi, int gap, bool unit) {
   int last = -1; // last entry of the previous visible child
   for (int j = lo; j < hi;) {
     int end = j;
     if (ents[j].grp == 1)
       while (end + 1 < hi && ents[end].grp != 2)
         end++;
+    else if (unit && ents[j].tag >= 0 && !ents[j].grp) // loose tag buttons:
+      while (end + 1 < hi && !ents[end + 1].grp && ents[end + 1].tag >= 0)
+        end++; // one child, spaced by the #workspaces gap
     if (module_entry_base_width(&ents[j]) || ents[j].grp) {
       if (last >= 0)
         ents[last].gap_after = (uint32_t)gap;
