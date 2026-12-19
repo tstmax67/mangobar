@@ -117,6 +117,7 @@ typedef struct {
   char module[32]; /* internal module name */
   char fmt[256];   /* tooltip-format string (empty = built-in default) */
   bool disabled;   /* "tooltip": false */
+  int max_len;     /* "tooltip-max-length": chars per line; -1 = global, 0 = off */
 } MangoTooltipFormat;
 
 typedef struct {
@@ -223,6 +224,7 @@ typedef struct {
   int tooltip_count;
   MangoMaxLen max_lens[MANGOBAR_MAX_LENS];
   int max_len_count;
+  int tooltip_max_len; // global "tooltip-max-length": chars per tooltip line (0 = unlimited)
   char ellipsis[16]; // global cut marker for over-long text (default "...")
   MangoEllipsis ellipses[MANGOBAR_MAX_LENS]; // per-module overrides
   int ellipsis_count;

@@ -212,6 +212,10 @@ Every module accepts these options:
 | --- | --- | --- |
 | `tooltip-format` | string | Tooltip text; supports the module's own placeholders and `\n` for new lines |
 | `tooltip` | bool | Set to `false` to disable the tooltip for this module |
+| `tooltip-max-length` | int (chars) | Max characters per tooltip line for this module; longer lines are cut with the `ellipsis`. `0` = unlimited. Overrides the global value |
+
+The same `tooltip-max-length` key at the top level of the config sets the
+default for all modules (default `0`, unlimited).
 
 `clock` / `clock#date` uses the same `{:%...}` syntax as `format`. `tags` adds
 `{tag}` and `{state}` (`active`, `occupied`, `empty`, `urgent`, `overview`),

@@ -371,7 +371,9 @@ static void cfg_tooltip(cJSON *m, const char *module) {
   cJSON *t = cJSON_GetObjectItemCaseSensitive(m, "tooltip");
   bool has_fmt = cJSON_IsString(f);
   bool off = cJSON_IsBool(t) && cJSON_IsFalse(t);
-  if (!has_fmt && !off)
+  cJSON *ml = cJSON_GetObjectItemCaseSensitive(m, "tooltip-max-length");
+  bool has_ml = cJSON_IsNumber(ml);
+  if (!has_fmt && !off && !has_ml)
     return;
   MangoTooltipFormat *tf = NULL;
   for (int i = 0; i < parse_target->tooltip_count; i++)
@@ -382,8 +384,11 @@ static void cfg_tooltip(cJSON *m, const char *module) {
       return;
     tf = &parse_target->tooltips[parse_target->tooltip_count++];
     snprintf(tf->module, sizeof(tf->module), "%s", module);
+    tf->max_len = -1;
   }
   tf->disabled = off;
+  if (has_ml)
+    tf->max_len = ml->valueint < 0 ? 0 : ml->valueint;
   if (has_fmt) {
     if (strncmp(module, "clock", 5) == 0)
       convert_clock_format(f->valuestring, tf->fmt, sizeof(tf->fmt));
@@ -957,6 +962,7 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->radius_default = 0;
   cfg->layer = 2; // TOP
   cfg->max_title_len = 50;
+  cfg->tooltip_max_len = 0;
   snprintf(cfg->ellipsis, sizeof(cfg->ellipsis), "%s", "...");
   cfg->sys_interval = 2;
   cfg->cpu_interval = 0; // fall back to sys_interval
@@ -1102,6 +1108,10 @@ static int parse_object_into(cJSON *root, MangoConfig *cfg) {
     snprintf(cfg->font, sizeof(cfg->font), "%s", v->valuestring);
   // Global ellipsis: what replaces text that does not fit ("" = none)
   cfg_str(root, "ellipsis", cfg->ellipsis, sizeof(cfg->ellipsis));
+  // Global tooltip line limit in characters (0 = unlimited)
+  cfg->tooltip_max_len = cfg_int(root, "tooltip-max-length", 0);
+  if (cfg->tooltip_max_len < 0)
+    cfg->tooltip_max_len = 0;
   if ((v = cJSON_GetObjectItemCaseSensitive(root, "buffer-scale")) &&
       cJSON_IsNumber(v) && v->valueint > 0)
     cfg->buffer_scale = v->valueint;

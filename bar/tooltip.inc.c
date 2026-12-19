@@ -53,7 +53,7 @@ static const MangoTooltipFormat *tooltip_cfg(const char *module) {
 // A module only gets a tooltip when it has "tooltip-format", except clock,
 // title and network, which keep a built-in default. "tooltip": false
 // disables any of them.
-static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
+static bool tooltip_text_raw(Bar *bar, const Hotspot *h, char *out, size_t n) {
   const char *m = h->module;
   if (bar->profile)
     g_cfg_ptr = &bar->profile->config;
@@ -206,6 +206,43 @@ static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
     const FmtArg a[] = {{"{text}", h->text}, {"{}", h->text}};
     format_expand(fmt, a, LENGTH(a), out, n);
   }
+  return out[0] != '\0';
+}
+
+// Cut every line of the tooltip to "tooltip-max-length" characters (per
+// module, falling back to the global value; 0 = unlimited).
+static bool tooltip_text(Bar *bar, const Hotspot *h, char *out, size_t n) {
+  if (!tooltip_text_raw(bar, h, out, n))
+    return false;
+  const MangoTooltipFormat *tf = tooltip_cfg(h->module);
+  int lim = tf && tf->max_len >= 0 ? tf->max_len : g_cfg.tooltip_max_len;
+  if (lim <= 0)
+    return true;
+  const char *el = module_ellipsis(h->module);
+  char res[512], line[512];
+  size_t rl = 0;
+  for (const char *p = out; *p;) {
+    const char *e = strchr(p, '\n');
+    size_t len = e ? (size_t)(e - p) : strlen(p);
+    if (len >= sizeof(line))
+      len = sizeof(line) - 1;
+    memcpy(line, p, len);
+    line[len] = '\0';
+    char cut[512];
+    truncate_utf8_string(cut, line, sizeof(cut), lim, el);
+    size_t cl = strlen(cut);
+    if (rl + cl + 2 > sizeof(res))
+      break;
+    memcpy(res + rl, cut, cl);
+    rl += cl;
+    p += len;
+    if (*p == '\n') {
+      res[rl++] = '\n';
+      p++;
+    }
+  }
+  res[rl] = '\0';
+  snprintf(out, n, "%s", res);
   return out[0] != '\0';
 }
 
