@@ -18,7 +18,12 @@ void style_solid_bg(Style *s) {
   }
 }
 
+// Origin layer being resolved: -1 = every rule, 0 = built-in, 1 = user.
+static int s_origin = -1;
+
 static void apply_rule(Style *dst, const StyleRule *r) {
+  if (s_origin >= 0 && (int)r->user != s_origin)
+    return;
   const Style *s = &r->style;
   if (s->color_set)
     dst->color = s->color;
@@ -59,6 +64,10 @@ static void apply_rule(Style *dst, const StyleRule *r) {
     dst->margin_left = s->margin_left;
   if (s->margin_right_set)
     dst->margin_right = s->margin_right;
+  if (s->margin_top_set)
+    dst->margin_top = s->margin_top;
+  if (s->margin_bottom_set)
+    dst->margin_bottom = s->margin_bottom;
   if (s->gap_set)
     dst->gap = s->gap;
   if (s->radius_set)
@@ -125,6 +134,8 @@ static void apply_rule(Style *dst, const StyleRule *r) {
   dst->padding_bottom_set |= s->padding_bottom_set;
   dst->margin_left_set |= s->margin_left_set;
   dst->margin_right_set |= s->margin_right_set;
+  dst->margin_top_set |= s->margin_top_set;
+  dst->margin_bottom_set |= s->margin_bottom_set;
   dst->gap_set |= s->gap_set;
   dst->radius_set |= s->radius_set;
   dst->min_width_set |= s->min_width_set;
@@ -136,7 +147,12 @@ static void apply_rule(Style *dst, const StyleRule *r) {
 Style style_overlay(const Style *base, const Style *over) {
   Style d = *base;
   StyleRule fake = {.style = *over};
+  // `over` is already resolved: it must not be filtered by the origin layer
+  // (fake.user is false, so the user pass would drop it).
+  int saved = s_origin;
+  s_origin = -1;
   apply_rule(&d, &fake);
+  s_origin = saved;
   return d;
 }
 
@@ -161,6 +177,10 @@ void style_mask(Style *dst, const Style *by) {
     dst->margin_left_set = false;
   if (by->margin_right_set)
     dst->margin_right_set = false;
+  if (by->margin_top_set)
+    dst->margin_top_set = false;
+  if (by->margin_bottom_set)
+    dst->margin_bottom_set = false;
   if (by->gap_set)
     dst->gap_set = false;
   if (by->radius_set)
@@ -237,9 +257,30 @@ static int match_classes(const char *sel, const char *const *classes, int count,
   return is_hover == hover ? spec : 0;
 }
 
-Style style_resolve_classes(const StyleSheet *ss, const char *module,
+// "#custom-module" styles every "custom-<name>" module: it sits above "*" and
+// "#modules-<side> *", and below the module's own "#custom-<name>" rules.
+static bool is_custom_module(const char *module) {
+  return strncmp(module, "custom-", 7) == 0 &&
+         strcmp(module, "custom-module") != 0;
+}
+
+static Style resolve_classes_one(const StyleSheet *ss, const char *module,
+                                 const char *const *classes, int count,
+                                 bool hover);
+
+static Style style_resolve_classes_impl(const StyleSheet *ss, const char *module,
                             const char *const *classes, int count,
                             bool hover) {
+  Style own = resolve_classes_one(ss, module, classes, count, hover);
+  if (!is_custom_module(module))
+    return own;
+  Style all = resolve_classes_one(ss, "custom-module", classes, count, hover);
+  return style_overlay(&all, &own);
+}
+
+static Style resolve_classes_one(const StyleSheet *ss, const char *module,
+                                 const char *const *classes, int count,
+                                 bool hover) {
   Style s = {0};
   // More class conditions win, then file order. Match each rule once.
   int idx[128];
@@ -274,8 +315,37 @@ Style style_resolve_classes(const StyleSheet *ss, const char *module,
 }
 
 // Apply "#scope *" rules (state-less, or matching `state`).
+// Does a `*` rule's state suffix apply to `module` in `state`? Besides the
+// plain state (`*:hover`) a rule can exclude modules by id: `*:not(#mpd)`,
+// `*:not(#cpu):not(#mem)` (it then applies in every state).
+static bool star_state_ok(const char *rs, const char *module,
+                          const char *state) {
+  if (!rs[0])
+    return true;
+  if (state && strcmp(rs, state) == 0)
+    return true;
+  if (strncmp(rs, "not(#", 5) != 0)
+    return false;
+  size_t ml = module ? strlen(module) : 0;
+  for (const char *p = rs; *p;) {
+    if (*p == ':')
+      p++;
+    if (strncmp(p, "not(#", 5) != 0)
+      return false;
+    p += 5;
+    size_t n = strcspn(p, ")");
+    if (p[n] != ')')
+      return false;
+    if (n == ml && strncmp(p, module, n) == 0)
+      return false;
+    p += n + 1;
+  }
+  return true;
+}
+
 static void apply_scoped_star(const StyleSheet *ss, Style *s,
-                              const char *scope, const char *state) {
+                              const char *scope, const char *module,
+                              const char *state) {
   if (!scope || !scope[0])
     return;
   for (int i = 0; i < ss->rule_count; i++) {
@@ -283,12 +353,12 @@ static void apply_scoped_star(const StyleSheet *ss, Style *s,
     if (!r->parent[0] || strcmp(r->parent, scope) != 0 ||
         strcmp(r->module, "*") != 0)
       continue;
-    if (r->state[0] == '\0' || (state && strcmp(r->state, state) == 0))
+    if (star_state_ok(r->state, module, state))
       apply_rule(s, r);
   }
 }
 
-Style style_resolve_in_container(const StyleSheet *ss, const char *container,
+static Style style_resolve_in_container_impl(const StyleSheet *ss, const char *container,
                                  const char *module, const char *state) {
   Style s = {0};
   // 1. "*" rules
@@ -297,13 +367,20 @@ Style style_resolve_in_container(const StyleSheet *ss, const char *container,
     if (r->parent[0])
       continue;
     if (strcmp(r->module, "*") == 0 &&
-        (r->state[0] == '\0' ||
-         (state && strcmp(r->state, state) == 0)))
+        star_state_ok(r->state, module, state))
       apply_rule(&s, r);
   }
   // 2. "#modules-<side> *" ("#bar *" styles the containers, not modules:
   //    see style_resolve_box)
-  apply_scoped_star(ss, &s, container, state);
+  apply_scoped_star(ss, &s, container, module, state);
+  // 2b. "#custom-module" (every custom-<name> module)
+  if (is_custom_module(module))
+    for (int i = 0; i < ss->rule_count; i++) {
+      const StyleRule *r = &ss->rules[i];
+      if (!r->parent[0] && strcmp(r->module, "custom-module") == 0 &&
+          (r->state[0] == '\0' || (state && strcmp(r->state, state) == 0)))
+        apply_rule(&s, r);
+    }
   // 3. "#module"
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
@@ -331,7 +408,7 @@ Style style_resolve(const StyleSheet *ss, const char *module,
   return style_resolve_in_container(ss, NULL, module, state);
 }
 
-Style style_resolve_container_state(const StyleSheet *ss,
+static Style style_resolve_container_state_impl(const StyleSheet *ss,
                                     const char *container,
                                     const char *state) {
   Style s = {0};
@@ -360,7 +437,7 @@ bool style_has_bar_star(const StyleSheet *ss) {
 // The state-less "*" rules, reduced to the properties a target supports
 // (STAR_* bits): "*" reaches every selector, but each one only takes what it
 // can use.
-Style style_resolve_star(const StyleSheet *ss, unsigned caps) {
+static Style style_resolve_star_impl(const StyleSheet *ss, unsigned caps) {
   Style all = {0}, s = {0};
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
@@ -434,7 +511,7 @@ Style style_resolve_star(const StyleSheet *ss, unsigned caps) {
 
 // "*" (box properties), "#bar *" (state-less: containers have no states), then the
 // container's own "#modules-<side>" rules.
-Style style_resolve_box(const StyleSheet *ss, const char *container) {
+static Style style_resolve_box_impl(const StyleSheet *ss, const char *container) {
   Style s = style_resolve_star(ss, STAR_BOX);
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
@@ -446,7 +523,7 @@ Style style_resolve_box(const StyleSheet *ss, const char *container) {
   return style_overlay(&s, &own);
 }
 
-Style style_resolve_module_only(const StyleSheet *ss, const char *module,
+static Style style_resolve_module_only_impl(const StyleSheet *ss, const char *module,
                                 const char *state) {
   Style s = {0};
   for (int i = 0; i < ss->rule_count; i++) {
@@ -468,7 +545,7 @@ Style style_resolve_module_only(const StyleSheet *ss, const char *module,
   return s;
 }
 
-Style style_resolve_scoped(const StyleSheet *ss, const char *parent,
+static Style style_resolve_scoped_impl(const StyleSheet *ss, const char *parent,
                            const char *module, const char *state) {
   Style s = style_resolve_module_only(ss, module, state);
   if (!parent || !parent[0])
@@ -634,11 +711,18 @@ int style_find_default_path(char *out, size_t outsz) {
   return -1;
 }
 
-Style style_resolve_state_only(const StyleSheet *ss, const char *module,
+static Style style_resolve_state_only_impl(const StyleSheet *ss, const char *module,
                                const char *state) {
   Style s = {0};
   if (!state || !state[0])
     return s;
+  if (is_custom_module(module))
+    for (int i = 0; i < ss->rule_count; i++) {
+      const StyleRule *r = &ss->rules[i];
+      if (!r->parent[0] && strcmp(r->module, "custom-module") == 0 &&
+          strcmp(r->state, state) == 0)
+        apply_rule(&s, r);
+    }
   for (int i = 0; i < ss->rule_count; i++) {
     const StyleRule *r = &ss->rules[i];
     if (!r->parent[0] && strcmp(r->module, module) == 0 &&
@@ -646,4 +730,50 @@ Style style_resolve_state_only(const StyleSheet *ss, const char *module,
       apply_rule(&s, r);
   }
   return s;
+}
+
+// Layered resolution: built-in rules first, then the user's on top.
+#define LAYERED(ss, CALL)                                                      \
+  do {                                                                         \
+    if (s_origin >= 0 || !(ss)->has_user)                                      \
+      return CALL;                                                             \
+    s_origin = 0;                                                              \
+    Style lo_ = CALL;                                                          \
+    s_origin = 1;                                                              \
+    Style hi_ = CALL;                                                          \
+    s_origin = -1;                                                             \
+    return style_overlay(&lo_, &hi_);                                          \
+  } while (0)
+
+Style style_resolve_classes(const StyleSheet *ss, const char *module,
+                            const char *const *classes, int count,
+                            bool hover) {
+  LAYERED(ss, style_resolve_classes_impl(ss, module, classes, count, hover));
+}
+Style style_resolve_in_container(const StyleSheet *ss, const char *container,
+                                 const char *module, const char *state) {
+  LAYERED(ss, style_resolve_in_container_impl(ss, container, module, state));
+}
+Style style_resolve_container_state(const StyleSheet *ss,
+                                    const char *container,
+                                    const char *state) {
+  LAYERED(ss, style_resolve_container_state_impl(ss, container, state));
+}
+Style style_resolve_star(const StyleSheet *ss, unsigned caps) {
+  LAYERED(ss, style_resolve_star_impl(ss, caps));
+}
+Style style_resolve_box(const StyleSheet *ss, const char *container) {
+  LAYERED(ss, style_resolve_box_impl(ss, container));
+}
+Style style_resolve_module_only(const StyleSheet *ss, const char *module,
+                                const char *state) {
+  LAYERED(ss, style_resolve_module_only_impl(ss, module, state));
+}
+Style style_resolve_scoped(const StyleSheet *ss, const char *parent,
+                           const char *module, const char *state) {
+  LAYERED(ss, style_resolve_scoped_impl(ss, parent, module, state));
+}
+Style style_resolve_state_only(const StyleSheet *ss, const char *module,
+                               const char *state) {
+  LAYERED(ss, style_resolve_state_only_impl(ss, module, state));
 }

@@ -162,8 +162,11 @@ static void match_check_loops(StyleSheet *ss) {
     }
   }
   ss->match_width = false;
+  // #tray-item ignores width / min-width (see tray_item_style), so a match()
+  // of them there must not switch the width-matching pass on.
   for (int i = 0; i < ss->rule_count; i++)
     if (!ss->rules[i].parent[0] &&
+        strcmp(ss->rules[i].module, "tray-item") != 0 &&
         (ss->rules[i].style.width_match || ss->rules[i].style.min_width_match))
       ss->match_width = true;
 }
@@ -229,6 +232,16 @@ int style_sheet_parse(StyleSheet *ss, const char *buf) {
   char stack[MANGOBAR_MAX_IMPORT_DEPTH][PATH_MAX];
   int ret = style_parse_internal(ss, buf, NULL, stack, 0);
   match_check_loops(ss);
+  return ret;
+}
+
+int style_sheet_load_over(StyleSheet *ss, const char *path) {
+  int n0 = ss->rule_count;
+  int ret = style_sheet_load(ss, path);
+  for (int i = n0; i < ss->rule_count; i++)
+    ss->rules[i].user = true;
+  if (ss->rule_count > n0)
+    ss->has_user = true;
   return ret;
 }
 

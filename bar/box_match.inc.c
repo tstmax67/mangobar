@@ -253,7 +253,7 @@ static void match_measure_hidden_tags(WidthMatch *wm) {
     if (hid[i].grp == 1)
       wm->hid_group = hid[i].grp_cw;
     else if (entry_is_tag_button(&hid[i]))
-      sum += module_entry_content(&hid[i]);
+      sum += module_entry_width(&hid[i]); // outer width + #workspaces gap
   }
   if (!wm->hid_group)
     wm->hid_group = sum;
@@ -316,7 +316,7 @@ static uint32_t match_width_of(WidthMatch *wm, int j, int kind) {
       }
       uint32_t ew = module_entry_content(e);
       if (btn && want_ws)
-        sum += ew; // no group box: the row of buttons
+        sum += module_entry_width(e); // no group box: the row of buttons
       else if (ew > w)
         w = ew; // several instances: the widest
     }
@@ -367,25 +367,31 @@ static EntryGeom layout_tray_entry(Bar *bar, const ModuleEntry *e, uint32_t x,
                                    uint32_t max_x, uint32_t buf_h) {
   EntryGeom g = {.x0 = x, .x1 = x, .x2 = x, .end = x + e->width, .paint = x};
   int count = 0;
-  MangobarTrayItem **items = tray_visible_items(tray, &count);
-  uint32_t tray_x1 = x + g_rt->st_tray.margin_l;
+  MangobarTrayItem **items = tray_items(TRAY_IN_BAR, &count);
+  uint32_t tray_x1 = x + (uint32_t)tray_group_margin_l();
   uint32_t tray_body_w =
-      e->width - g_rt->st_tray.margin_l - g_rt->st_tray.margin_r;
+      e->width - (uint32_t)tray_group_margin_l() - (uint32_t)tray_group_margin_r();
   if (tray_x1 + tray_body_w > max_x)
     tray_body_w = max_x > tray_x1 ? max_x - tray_x1 : 0;
   g.x1 = tray_x1;
   g.x2 = tray_x1 + tray_body_w;
   g.paint = g.x2;
-  int tpad = g_rt->st_tray.pad_l > 0 ? g_rt->st_tray.pad_l : g_cfg.tray_pad;
+  // Icons sit at pad-left + i * (size + gap); each click area reaches halfway
+  // into the gaps, the first / last one to the edge of the box.
+  int tpad = tray_group_pad_l();
   int tsize = e->tray_icon_size;
-  uint32_t cur = tray_x1;
+  int gap = g_cfg.tray_gap;
+  uint32_t ix = tray_x1 + (uint32_t)tpad;
   for (int i = 0; i < count; i++) {
-    uint32_t x2 = cur + (uint32_t)tsize + (uint32_t)tpad +
-                  (uint32_t)g_rt->st_tray.pad_r;
-    record_tray_hotspot(bar, items[i], cur, x2);
-    if (x2 > g.paint)
-      g.paint = x2;
-    cur += (uint32_t)(tsize + g_cfg.tray_gap);
+    ModuleStyle is = tray_item_frame(bar, items[i]);
+    uint32_t cw = (uint32_t)tray_cell_width(&is, tsize);
+    uint32_t hx1 = i == 0 ? tray_x1 : ix - (uint32_t)(gap / 2);
+    uint32_t hx2 = i == count - 1 ? g.x2 : ix + cw + (uint32_t)(gap - gap / 2);
+    ix += cw + (uint32_t)gap;
+    if (hx2 > g.x2)
+      hx2 = g.x2;
+    if (hx1 < hx2)
+      record_tray_hotspot(bar, items[i], hx1, hx2);
   }
   (void)buf_h;
   return g;
@@ -396,10 +402,10 @@ static void paint_tray_entry(Bar *bar, const ModuleEntry *e, const EntryGeom *g,
                              pixman_image_t *fg_mask, pixman_image_t *bg,
                              uint32_t buf_h) {
   int count = 0;
-  MangobarTrayItem **items = tray_visible_items(tray, &count);
+  MangobarTrayItem **items = tray_items(TRAY_IN_BAR, &count);
   uint32_t tray_x1 = g->x1;
   uint32_t tray_body_w = g->x2 > g->x1 ? g->x2 - g->x1 : 0;
-  if (bar_bg_cr && tray_body_w > 0) {
+  if (bar_bg_cr && tray_body_w > 0 && !tray_boxed()) {
     cairo_pattern_t *pat = NULL;
     if (g_rt->st_tray.bg_gradient) {
       double x1d = (double)tray_x1, y1d = (double)g_rt->bar_top;
@@ -441,13 +447,29 @@ static void paint_tray_entry(Bar *bar, const ModuleEntry *e, const EntryGeom *g,
                         (double)tray_body_w, (double)buf_h,
                         module_radius(&g_rt->st_tray, buf_h));
   }
-  uint32_t cur = tray_x1;
-  int tpad = g_rt->st_tray.pad_l > 0 ? g_rt->st_tray.pad_l : g_cfg.tray_pad;
+  int tpad = tray_group_pad_l();
   int tsize = e->tray_icon_size;
+  int cx = (int)tray_x1 + tpad;
   for (int i = 0; i < count; i++) {
-    int dx = (int)cur + tpad;
+    ModuleStyle is = tray_item_frame(bar, items[i]);
+    int cw = tray_cell_width(&is, tsize);
+    int bw = cw - is.margin_l - is.margin_r; // the box, without its margins
+    if (bar_bg_cr && bw > 0) {
+      int rad = module_radius(&is, buf_h);
+      double r, g, b, a;
+      pixman_color_to_doubles(&is.bg, &r, &g, &b, &a);
+      if (a > 0) {
+        cairo_set_source_rgba(bar_bg_cr, r, g, b, a);
+        cairo_rounded_rect(bar_bg_cr, cx + is.margin_l, g_rt->bar_top,
+                           (double)bw, (double)buf_h, rad);
+        cairo_fill(bar_bg_cr);
+      }
+      paint_module_border(bar_bg_cr, &is, cx + is.margin_l, g_rt->bar_top,
+                          (double)bw, (double)buf_h, rad);
+    }
+    int dx = cx + is.margin_l + is.pad_l;
     int dy = g_rt->bar_top + ((int)buf_h - tsize) / 2;
     draw_tray_icon(bg, tray_item_icon(items[i]), tsize, dx, dy);
-    cur += (uint32_t)(tsize + g_cfg.tray_gap);
+    cx += cw + g_cfg.tray_gap;
   }
 }

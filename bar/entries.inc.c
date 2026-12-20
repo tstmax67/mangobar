@@ -256,15 +256,15 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     break;
   case M_CLOCK_TIME:
     dst = texts[(*text_n)++];
-    strftime(dst, 256, module_fmt("clock", g_cfg.clock_time_format, bar),
-             tm);
+    format_time(dst, 256, module_fmt("clock", g_cfg.clock_time_format, bar),
+                tm);
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_clock, .module = "clock",
                               .tag = -1};
     break;
   case M_CLOCK_DATE:
     dst = texts[(*text_n)++];
-    strftime(dst, 256, module_fmt("clock.date", g_cfg.clock_date_format, bar),
-             tm);
+    format_time(dst, 256,
+                module_fmt("clock.date", g_cfg.clock_date_format, bar), tm);
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_clock_date,
                               .module = "clock.date", .tag = -1,
                               .hover_states = {"date"}};
@@ -360,36 +360,79 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                                 .module = "hideclients", .tag = -1};
     }
     break;
-  case M_TRAY:
-    {
-      int tvis = 0;
-      if (tray && tray_visible_items(tray, &tvis) && tvis > 0) {
-        int tsize = g_cfg.tray_icon_size > 0
-                        ? g_cfg.tray_icon_size
-                        : (int)g_rt->bar_h - 2 * g_cfg.tray_pad;
-        if (tsize < 8)
-          tsize = 8;
-        if (tsize > (int)g_rt->bar_h - 2 * g_cfg.tray_pad)
-          tsize = (int)g_rt->bar_h - 2 * g_cfg.tray_pad;
-        uint32_t tw = (uint32_t)(tvis * tsize + (tvis - 1) * g_cfg.tray_gap +
-                                 g_rt->st_tray.pad_l + g_rt->st_tray.pad_r +
-                                 g_rt->st_tray.margin_l + g_rt->st_tray.margin_r);
-        ents[n++] = (ModuleEntry){.module = "tray",
-                                  .st = &g_rt->st_tray,
-                                  .tag = -1,
-                                  .is_tray = true,
-                                  .width = tw,
-                                  .tray_icon_size = tsize};
+  case M_TRAY: {
+    int nbar = 0, tvis = 0;
+    MangobarTrayItem **pinned = NULL;
+    if (tray) {
+      pinned = tray_items(TRAY_IN_BAR, &nbar);
+      tray_items(TRAY_IN_POPUP, &tvis);
+    }
+    ModuleEntry pin_ent, btn_ent;
+    bool have_pin = false, have_btn = false;
+    if (nbar > 0) { // pinned items: icons right in the bar
+      int tsize = tray_bar_icon_size();
+      int padl = tray_group_pad_l();
+      int padr = tray_group_pad_r();
+      int cells = 0; // each item's box ("#tray-item") around its icon
+      for (int i = 0; i < nbar; i++) {
+        ModuleStyle is = tray_item_frame(bar, pinned[i]);
+        cells += tray_cell_width(&is, tsize);
       }
+      uint32_t w = (uint32_t)(tray_group_margin_l() + tray_group_margin_r() +
+                              padl + padr + cells +
+                              (nbar - 1) * g_cfg.tray_gap);
+      pin_ent = (ModuleEntry){.st = &g_rt->st_tray, .module = "tray-items",
+                              .tag = -1, .is_tray = true, .width = w,
+                              .tray_icon_size = tsize};
+      have_pin = true;
+    }
+    // "hide-empty": no button while the popup would have no icons (nothing in
+    // the tray, or everything is pinned / hidden). Otherwise it is always
+    // shown, but it never opens an empty popup (clicking it does nothing).
+    bool show_btn = tvis > 0 || !g_cfg.tray_hide_empty;
+    // The grid is sized once when it opens, so if the icons change under it
+    // (an app quits, an item gets pinned) it would be left as a stale or empty
+    // box: close it. Only judged by the bar that opened it, since other bars
+    // may have their own pinned / hidden rules. With no button left (hide-empty)
+    // nothing else could close it either.
+    if (tray_empty_open && (!show_btn || tvis > 0))
+      menu_close(); // icons appeared (or no button): drop the popup-less state
+    if (tray_popup_is_open() && !tray_empty_open &&
+        (!show_btn || tvis <= 0 || tray_popup_stale(bar, tvis)))
+      menu_close();
+    if (show_btn) {
+      bool op = tray_popup_is_open();
+      const char *f = op ? g_cfg.tray_fmt_open : g_cfg.tray_fmt_closed;
+      if (!*f) // arrow points where the popup is (or will be) opening
+        f = (op != tray_popup_up(bar)) ? "\u25B4" : "\u25BE";
+      dst = texts[(*text_n)++];
+      snprintf(dst, 256, "%s", f);
+      btn_ent = (ModuleEntry){.text = dst, .st = &g_rt->st_tray,
+                              .module = "tray", .tag = -1};
+      have_btn = true;
+    }
+    // "pinned-position": pinned icons either left of the popup button or
+    // (default) right of it.
+    if (g_cfg.tray_pinned_left) {
+      if (have_pin)
+        ents[n++] = pin_ent;
+      if (have_btn)
+        ents[n++] = btn_ent;
+    } else {
+      if (have_btn)
+        ents[n++] = btn_ent;
+      if (have_pin)
+        ents[n++] = pin_ent;
     }
     break;
+  }
   default:
     break;
   }
   // Apply per-module max width to the formatted text (tags keep their short
   // labels untouched).
   for (int i = 0; i < n; i++) {
-    if (strcmp(ents[i].module, "tags") == 0)
+    if (ents[i].is_tray || strcmp(ents[i].module, "tags") == 0)
       continue;
     int ml = module_max_length(ents[i].module);
     if (ml > 0)
@@ -472,6 +515,10 @@ static void apply_states(const Bar *bar, int id, ModuleEntry *e) {
       if (g_mpd.d.repeat)
         add_class(e, "repeat");
     }
+  } else if (id == M_TRAY) {
+    // #tray.open / #tray.open:hover while the popup is showing
+    if (tray_popup_is_open())
+      add_class(e, "open");
   } else if (id == M_CPU || id == M_MEM || id == M_BRIGHTNESS ||
              id == M_WIREPLUMBER) {
     add_class(e, threshold_state(css,
@@ -521,9 +568,11 @@ static int build_module_entries(Bar *bar, const int *order, int count,
             strcmp(e->module, "clock.date") == 0      ? "clock"
             : strncmp(e->module, "battery#", 8) == 0 ? "battery"
                                                      : e->module;
-        // "#modules-<side> *:hover", then "#module:hover"
-        Style hs = style_resolve_container_state(
+        // "*:hover", "#modules-<side> *:hover", then "#module:hover"
+        Style hs = style_resolve_state_only(&g_style_sheet, "*", "hover");
+        Style hc = style_resolve_container_state(
             &g_style_sheet, g_box >= 0 ? box_ids[g_box] : NULL, "hover");
+        hs = style_overlay(&hs, &hc);
         Style hm = style_resolve_state_only(&g_style_sheet, hmod, "hover");
         hs = style_overlay(&hs, &hm);
         hover_st = *e->st;

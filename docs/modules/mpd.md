@@ -34,7 +34,7 @@ unreachable it retries every `retry-interval` seconds (5 by default).
 | `retry-interval` | int | `5` | Seconds between reconnect attempts while MPD is unreachable (minimum 1) |
 | `connect-timeout` | int | `30` | Seconds a connect / handshake step may take before it is abandoned and retried. `0` disables it |
 | `playing-interval` | int | `1000` | Milliseconds between status re-reads while playing, used only while a format shows `{elapsedTime}`. MPD sends no event for a seek, so this is how a seek shows up; lower it for a faster reaction, raise it for fewer wake-ups (minimum 50) |
-| `format` | string | empty | Format while playing, and the fallback for every state without its own format. Empty shows nothing |
+| `format` | string | `{title}` | Format while playing, and the fallback for every state without its own format |
 | `format-paused` | string | empty | Format while paused; unset uses `format` |
 | `format-stopped` | string | empty | Format while stopped; unset uses `format` |
 | `format-disconnected` | string | empty | Format while MPD is unreachable; unset uses `format` |
@@ -77,7 +77,7 @@ Stopped: only `{stateIcon}` (the `stopped` icon), `{consumeIcon}`,
 When `format-stopped` / `format-disconnected` are not set, `format` is used and
 those placeholders simply come out empty, so a `format` of
 `{stateIcon} {artist} - {title}` shows just the icon. Set the per-state formats
-to show something else. With no `format` at all the module shows nothing.
+to show something else. Setting `format` to an empty string shows nothing.
 
 ## Styling
 

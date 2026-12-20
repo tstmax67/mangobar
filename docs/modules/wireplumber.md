@@ -31,7 +31,7 @@ immediately on external changes.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `format` | string | empty | Normal format (see placeholders). If nothing is set the module shows no text but stays visible |
+| `format` | string | `{}%` | Normal format (see placeholders) |
 | `format-muted` | string | `format` | Format used while muted |
 | `format-disconnected` | string | `format` | Format used while WirePlumber is unreachable or there is no default sink |
 | `tooltip-muted` | string | `tooltip-format` | Tooltip used while muted |

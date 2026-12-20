@@ -120,7 +120,9 @@
     },
     "tray": {
         "icon-size": 25,
-        "spacing": 10
+        "pinned": [],
+        // "pinned-position": "left",  // default: "right" of the popup button
+        "hidden": []
     },
 
     "custom/power": {

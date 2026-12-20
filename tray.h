@@ -26,6 +26,10 @@ void tray_dispatch(MangobarTray *tray);
 MangobarTrayItem **tray_visible_items(MangobarTray *tray, int *count);
 
 const char *tray_item_id(MangobarTrayItem *item);
+// SNI "Id" property (e.g. "nm-applet"), may be NULL until the app answers
+const char *tray_item_name(MangobarTrayItem *item);
+// SNI "Title" property, may be NULL
+const char *tray_item_title(MangobarTrayItem *item);
 // Icon (ARGB32 premultiplied, owned by caller)
 pixman_image_t *tray_item_icon(MangobarTrayItem *item);
 // Icon natural size

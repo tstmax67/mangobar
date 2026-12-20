@@ -131,6 +131,7 @@ typedef struct Bar {
   int hideclients;
   int hover_tag; // hovered tag index, -1 = none
   char hover_module[64]; // hovered non-tag module ("#module:hover"), "" = none
+  char hover_tray[128];  // hovered pinned tray item ("#tray-item:hover"), "" = none
   int battery_pct[MANGOBAR_MAX_BATTERIES];
   bool battery_present[MANGOBAR_MAX_BATTERIES];
   bool battery_on_ac[MANGOBAR_MAX_BATTERIES];
@@ -179,6 +180,13 @@ typedef struct Bar {
   int buf_stale[MANGOBAR_BUF_POOL][4]; // x0,y0,x1,y1 differing from cache
   BarBufTag buf_tag[MANGOBAR_BUF_POOL];
   AnimState anim;
+  // Pinned tray icon boxes ("#tray-item") as drawn in the current frame, with
+  // their transitions / animations applied (see tray_anim_update()).
+  struct {
+    MangobarTrayItem *item;
+    ModuleStyle st;
+  } tray_frames[MANGOBAR_TRAY_MAX_ITEMS];
+  int tray_frame_count;
   uint64_t anim_drawn_ms; // time of the last draw, paces animation frames
   uint64_t poll_hash;     // hash of polled values at the last interval redraw
   struct wl_list link;
@@ -452,6 +460,14 @@ static const struct wl_pointer_listener pointer_listener;
 static const struct wl_touch_listener touch_listener;
 
 static MangobarTray *tray;
+// Tray button is "open" while nothing is in the popup: no popup surface, but
+// the button still toggles its open/closed text and #tray.open state.
+static bool tray_empty_open;
+static bool tray_popup_is_open(void);
+static bool tray_popup_up(Bar *bar);
+static void menu_close(void);
+static bool tray_popup_stale(Bar *bar, int nitems);
+static void tray_popup_toggle(Bar *bar, double x);
 
 static int ipc_fd = -1;
 static char ipc_buf[65536];

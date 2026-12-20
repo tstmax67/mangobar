@@ -81,7 +81,7 @@ static void entry_signature(const Bar *bar, const ModuleEntry *e, char *ident,
   }
   if (e->is_tray) {
     int n = 0;
-    MangobarTrayItem **items = tray_visible_items(tray, &n);
+    MangobarTrayItem **items = tray_items(TRAY_IN_BAR, &n);
     uint64_t th = 1469598103934665603ULL;
     for (int i = 0; i < n; i++) {
       const char *id = tray_item_id(items[i]);
@@ -89,6 +89,8 @@ static void entry_signature(const Bar *bar, const ModuleEntry *e, char *ident,
         th = hash_mix(th, (unsigned char)*p);
       th = hash_mix(th, tray_item_icon_rev(items[i]));
       th = hash_mix(th, (uint64_t)(uintptr_t)items[i]);
+      ModuleStyle is = tray_item_frame(bar, items[i]); // CSS / hover / animation
+      th = hash_mix(th, style_sig(&is));
     }
     if ((size_t)o < ksz - 16)
       snprintf(key + o, ksz - (size_t)o, "|t%016llx|s%d|n%d",
@@ -462,6 +464,7 @@ static void draw_bar(Bar *bar) {
   uint64_t now = now_ms();
   bar->anim_drawn_ms = now;
   anim_frame_begin(&bar->anim);
+  tray_anim_update(bar, now); // pinned tray boxes: before any width is measured
   ModuleStyle right_frames[MAX_MODULE_ENTRIES];
   ModuleStyle center_frames[MAX_MODULE_ENTRIES];
   ModuleStyle left_frames[MAX_MODULE_ENTRIES];
@@ -634,10 +637,12 @@ static void draw_bar(Bar *bar) {
       right_start = right_edge;
   }
 
-  // Middle background
-  bool mid_valid = right_start > left_end;
-  int mid_x0 = (int)(left_end * (uint32_t)scale);
-  int mid_x1 = (int)(right_start * (uint32_t)scale);
+  // Bar background: the bottom layer behind everything, across the whole bar.
+  // Container backdrops and modules are composited over it, so any of them with
+  // a transparent background shows the layer below.
+  bool mid_valid = bar->width > 0;
+  int mid_x0 = 0;
+  int mid_x1 = (int)bar->width;
   int mid_y0 = top * scale;
   int mid_y1 = (top + (int)buf_h) * scale;
   pixman_color_t *mid_color =

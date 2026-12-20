@@ -197,9 +197,27 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
     // 1 value: both sides; 2+: right = 1st, left = 2nd; the rest is ignored
     int v[4];
     int n = parse_int_list(val, v);
-    st->margin_right = v[0];
-    st->margin_left = n >= 2 ? v[1] : v[0];
+    if (s_decl_tooltip) { // #tray-popup: CSS order top right bottom left
+      st->margin_top = v[0];
+      st->margin_right = n >= 2 ? v[1] : v[0];
+      st->margin_bottom = n >= 3 ? v[2] : v[0];
+      st->margin_left = n >= 4 ? v[3] : st->margin_right;
+      st->margin_top_set = st->margin_bottom_set = true;
+    } else {
+      st->margin_right = v[0];
+      st->margin_left = n >= 2 ? v[1] : v[0];
+    }
     st->margin_left_set = st->margin_right_set = true;
+  } else if (strcmp(prop, "margin-top") == 0) {
+    if (s_decl_tooltip) {
+      st->margin_top = parse_int(val);
+      st->margin_top_set = true;
+    }
+  } else if (strcmp(prop, "margin-bottom") == 0) {
+    if (s_decl_tooltip) {
+      st->margin_bottom = parse_int(val);
+      st->margin_bottom_set = true;
+    }
   } else if (strcmp(prop, "margin-left") == 0) {
     st->margin_left = parse_int(val);
     st->margin_left_set = true;
@@ -588,7 +606,8 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       p++;
     bool is_menu_rule = strstr(selector, "menu") != NULL;
     bool is_tooltip_rule = strstr(selector, "#tooltip") != NULL;
-    s_decl_tooltip = is_tooltip_rule;
+    // #tray-popup shares the tooltip box model (vertical padding / margin)
+    s_decl_tooltip = is_tooltip_rule || strstr(selector, "#tray-popup") != NULL;
     s_font_weight_global = selector_targets_whole_bar(selector);
     bool is_bar_rule = selector_is_bar(selector);
 

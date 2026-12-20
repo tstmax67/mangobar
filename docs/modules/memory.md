@@ -17,7 +17,7 @@ Shows memory usage, read from `/proc`.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `format` | string | `MEM:{}%` | Display format |
+| `format` | string | `{}%` | Display format |
 | `unit` | string | `GiB` | Unit for size placeholders: `B`, `KiB`, `MiB`, `GiB`, `TiB` |
 | `interval` | int (s) | global `sys-interval` | Refresh interval override; `0`/omitted uses the global value |
 

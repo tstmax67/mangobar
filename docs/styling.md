@@ -31,7 +31,7 @@ description: Style mangobar modules using its supported CSS subset.
 Each is a box around that section's modules (no box without rules or visible
 modules). Background, border, padding, margin, width, etc. apply to the box only
 and are drawn behind the modules. Nothing is inherited by the modules inside.
-`*` reaches containers with the properties they support (gap, background, border, border-radius, padding, margin, width / min / max-width, transition, animation); `#bar *` and `#modules-*` rules override it. `#bar` takes background, border, radius and margin from `*`, `#tooltip` takes color, background, border, radius, padding, width, text-align, and `#workspaces` takes the container set.
+`*` reaches containers with the properties they support (gap, background, border, border-radius, padding, margin, width / min / max-width, transition, animation); `#bar *` and `#modules-*` rules override it. `#bar` takes background, border, radius and margin from `*`, `#tooltip` takes color, background, border, radius, padding, width, text-align, and `#workspaces` takes the container set, without any width properties.
 `#bar *` is the default style of all three containers: it is applied to each of
 them before its own `#modules-*` rule, and every container gets a box (when it
 shows modules). It does **not** style the modules inside. To set a default for
@@ -51,6 +51,19 @@ nor are those after it (the tag group counts
 as one).
 
 Containers can `match()` each other only, modules cannot `match()` a container.
+
+## Excluding modules from `*`: `:not(#id)`
+
+A `*` rule can skip modules by id, alone or per container; several `:not()`
+can be chained:
+
+```css
+#modules-left *, #modules-right *:not(#mpd) { text-align: center; }
+*:not(#clock):not(#cpu) { color: #ebdbb2; }
+```
+
+It applies in every state (`:hover` included). Only ids are supported on `*`;
+`:not(.class)` stays for module rules (`#battery:not(.charging)`).
 
 ## match(): copy a style from another module
 
@@ -89,9 +102,12 @@ What the target's width is:
 
 - **Single module:** the width of its entry. With several instances
   (`battery#BAT0` / `battery#BAT1` under `#battery`, two clocks) the widest.
-- **`#workspaces`:** the whole tag group: group margin + padding + all visible
-  tag buttons + any extra from its own `width` / `min-width`. Without
-  `#workspaces` rules there is no group box, and it is just the row of buttons.
+- **`#workspaces`:** the width of all visible tag buttons (their padding,
+  margins and the `#workspaces` gap included), which is always the content
+  width of the group: `width` / `min-width` / `max-width` are not supported on
+  `#workspaces`. Group margin and padding are not
+  part of it. Without a group box (no background, border, padding or margin on
+  `#workspaces`) it is just the row of buttons.
 - **`#tags`:** the widest visible tag button. Its padding and
   font-weight come from the plain `#tags` rule (not a state).
 - **`#overview`:** the overview label.
@@ -189,6 +205,9 @@ bottom`). Color stops can use `@vars` and `mix(color1, color2, ratio)`:
 | `#module` | A module, e.g. `#cpu`, `#battery`, `#clock.date` |
 | `#module.state` | A module state, e.g. `#tags.active`, `#tags.urgent` |
 | `#custom-<name>` | A custom module |
+| `#tray-item` | Every pinned tray icon (see [Tray](modules/tray.md#styling-pinned-items)) |
+| `#tray-item.<name>` | One pinned tray icon, by its Id or Title |
+| `#tray-popup-item` | The cell behind each icon in the tray popup |
 | `#workspaces button` | Alias for `#tags` |
 | `#workspaces button:hover` | Alias for `#tags:hover` (real hover state) |
 

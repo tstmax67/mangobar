@@ -19,6 +19,175 @@ static void record_tray_hotspot(Bar *bar, MangobarTrayItem *item, uint32_t x1,
       (TrayHotspot){item, x1, x2};
 }
 
+// ---------- Tray item filtering ("pinned" / "hidden") ----------
+enum { TRAY_IN_BAR, TRAY_IN_POPUP };
+
+static bool tray_rule_hit(const char rules[][MANGOBAR_TRAY_RULE_LEN], int n,
+                          MangobarTrayItem *it) {
+  const char *names[2] = {tray_item_name(it), tray_item_title(it)};
+  for (int i = 0; i < n; i++)
+    for (int k = 0; k < 2; k++)
+      if (names[k] && *names[k] &&
+          fnmatch(rules[i], names[k], FNM_CASEFOLD) == 0)
+        return true;
+  return false;
+}
+
+// Visible tray items for one place: the bar (pinned) or the popup (the rest).
+// Hidden items are in neither. The result is a static array.
+static MangobarTrayItem **tray_items(int where, int *count) {
+  static MangobarTrayItem *out[MANGOBAR_TRAY_MAX_ITEMS];
+  *count = 0;
+  int n = 0;
+  MangobarTrayItem **all = tray_visible_items(tray, &n);
+  for (int i = 0; i < n; i++) {
+    if (tray_rule_hit(g_cfg.tray_hidden, g_cfg.tray_hidden_count, all[i]))
+      continue;
+    bool pin =
+        tray_rule_hit(g_cfg.tray_pinned, g_cfg.tray_pinned_count, all[i]);
+    if (pin == (where == TRAY_IN_BAR))
+      out[(*count)++] = all[i];
+  }
+  return out;
+}
+
+// ---------- Pinned item boxes ("#tray-item") ----------
+// Every pinned icon sits in its own box, styled like a module by "#tray-item".
+// ".<class>" narrows a rule to one item: its SNI Id or Title, lowercased with
+// every character outside [a-z0-9_-] replaced by "-" (so "Steam" is ".steam"
+// and "org.kde.foo" is ".org-kde-foo"). Styled like any module: "*", then
+// "#modules-<side> *" of the container that lists "tray", then "#tray-item".
+static void tray_class_name(const char *src, char *out, size_t sz) {
+  size_t o = 0;
+  for (const char *p = src ? src : ""; *p && o + 1 < sz; p++) {
+    unsigned char c = (unsigned char)*p;
+    out[o++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32)
+               : (isalnum(c) || c == '_' || c == '-') ? (char)c
+                                                       : '-';
+  }
+  out[o] = '\0';
+}
+
+static const char *module_container(const ProfileRuntime *rt, const char *module);
+
+static ModuleStyle tray_item_style(MangobarTrayItem *it, bool hover) {
+  ModuleStyle ms = {0};
+  char cn[2][64];
+  const char *cls[2];
+  int nc = 0;
+  const char *src[2] = {tray_item_name(it), tray_item_title(it)};
+  for (int i = 0; i < 2; i++) {
+    if (!src[i] || !*src[i])
+      continue;
+    tray_class_name(src[i], cn[nc], sizeof(cn[nc]));
+    cls[nc] = cn[nc];
+    nc++;
+  }
+  const char *box = module_container(g_rt, "tray");
+  Style s = style_resolve_in_container(&g_style_sheet, box, "tray-item", NULL);
+  Style c = style_resolve_classes(&g_style_sheet, "tray-item", cls, nc, false);
+  s = style_overlay(&s, &c);
+  if (hover) {
+    // "*:hover", "#modules-<side> *:hover", then "#tray-item:hover"
+    Style h = style_resolve_state_only(&g_style_sheet, "*", "hover");
+    s = style_overlay(&s, &h);
+    h = style_resolve_container_state(&g_style_sheet, box, "hover");
+    s = style_overlay(&s, &h);
+    h = style_resolve_state_only(&g_style_sheet, "tray-item", "hover");
+    s = style_overlay(&s, &h);
+    h = style_resolve_classes(&g_style_sheet, "tray-item", cls, nc, true);
+    s = style_overlay(&s, &h);
+  }
+  apply_css_resolved(&ms, s);
+  // A pinned item's box is sized by its icon plus padding and margins only:
+  // width / min-width / max-width (and match() of them) have no effect here,
+  // so drop them rather than let them reach the cache key or the animation.
+  ms.width = ms.min_width = ms.max_width = 0;
+  ms.width_match = ms.min_width_match = 0;
+  ms.match_dim = false;
+  return ms;
+}
+
+static bool tray_boxed(void);
+
+static bool tray_item_hovered(const Bar *bar, MangobarTrayItem *it) {
+  const char *id = tray_item_id(it);
+  return id && bar->hover_tray[0] && strcmp(id, bar->hover_tray) == 0;
+}
+
+// Resolve every pinned item's box for this frame. The target style (with
+// :hover) goes through the same transition / @keyframes engine as the other
+// modules, so the box properties it draws animate: background, border-radius,
+// padding-left / -right and margin-left / -right. Must run between
+// anim_frame_begin() and anim_frame_end(), before any width is measured.
+static void tray_anim_update(Bar *bar, uint64_t now) {
+  bar->tray_frame_count = 0;
+  if (!tray)
+    return;
+  int n = 0;
+  MangobarTrayItem **items = tray_items(TRAY_IN_BAR, &n);
+  for (int i = 0; i < n && i < MANGOBAR_TRAY_MAX_ITEMS; i++) {
+    const char *id = tray_item_id(items[i]);
+    ModuleStyle target = tray_item_style(items[i], tray_item_hovered(bar, items[i]));
+    char ident[112];
+    snprintf(ident, sizeof(ident), "t:%s", id ? id : "");
+    bar->tray_frames[i].item = items[i];
+    anim_apply(&bar->anim, &g_style_sheet, ident, &target, (int)g_rt->bar_h, now,
+               &bar->tray_frames[i].st);
+    bar->tray_frame_count = i + 1;
+  }
+}
+
+// The style a pinned item's box is drawn with right now (animated). Falls back
+// to the target style for an item tray_anim_update() has not seen.
+static ModuleStyle tray_item_frame(const Bar *bar, MangobarTrayItem *it) {
+  for (int i = 0; i < bar->tray_frame_count; i++)
+    if (bar->tray_frames[i].item == it)
+      return bar->tray_frames[i].st;
+  return tray_item_style(it, tray_item_hovered(bar, it));
+}
+
+// With any "#tray-item" rule the pinned icons are standalone boxes: the
+// "#tray" box (background, border, padding, margin) is then only the popup
+// button's, and nothing is drawn behind the icons but their own boxes.
+static bool tray_boxed(void) {
+  for (int i = 0; i < g_style_sheet.rule_count; i++)
+    if (strcmp(g_style_sheet.rules[i].module, "tray-item") == 0)
+      return true;
+  return false;
+}
+
+// Padding / margins of the box around all pinned icons.
+static int tray_group_pad_l(void) {
+  if (tray_boxed())
+    return 0;
+  return g_rt->st_tray.pad_l > 0 ? g_rt->st_tray.pad_l : g_cfg.tray_pad;
+}
+static int tray_group_pad_r(void) {
+  if (tray_boxed())
+    return 0;
+  return g_rt->st_tray.pad_r > 0 ? g_rt->st_tray.pad_r : g_cfg.tray_pad;
+}
+static int tray_group_margin_l(void) {
+  return tray_boxed() ? 0 : g_rt->st_tray.margin_l;
+}
+static int tray_group_margin_r(void) {
+  return tray_boxed() ? 0 : g_rt->st_tray.margin_r;
+}
+
+// Width of one pinned item's cell: margins + padding around the icon.
+static int tray_cell_width(const ModuleStyle *ms, int tsize) {
+  return ms->margin_l + ms->pad_l + tsize + ms->pad_r + ms->margin_r;
+}
+
+// Icon size of the pinned icons in the bar.
+static int tray_bar_icon_size(void) {
+  if (g_cfg.tray_icon_size > 0)
+    return g_cfg.tray_icon_size;
+  int s = (int)g_rt->bar_h * 2 / 3;
+  return s < 8 ? 8 : s;
+}
+
 typedef struct {
   uint32_t x0;
   uint32_t x1;
@@ -164,7 +333,7 @@ static void paint_module(Bar *bar, const char *module, int tag,
         text_x = x1 + il +
                  (align == 2 ? (inner - tw) / 2 : (inner - tw));
     }
-    draw_text(text, text_x, y, fg, fg_mask, NULL, &st->fg, NULL, max_x, buf_h,
+    draw_text(text, text_x, y, fg, fg_mask, NULL, &st->fg, &st->bg, max_x, buf_h,
               st->font_weight, st->font_size);
   }
 }

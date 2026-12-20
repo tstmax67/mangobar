@@ -17,7 +17,7 @@ Shows CPU usage or load average.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `format` | string | `CPU:{}%` | Display format (see placeholders below) |
+| `format` | string | `{}%` | Display format (see placeholders below) |
 | `interval` | int (s) | global `sys-interval` | Refresh interval override; `0`/omitted uses the global value |
 
 ## Placeholders

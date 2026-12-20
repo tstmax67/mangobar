@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 static MangoConfig legacy_cfg;
@@ -115,6 +116,23 @@ static void cfg_str(cJSON *obj, const char *key, char *dst, size_t sz) {
   cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
   if (cJSON_IsString(v))
     cfg_set(dst, sz, v->valuestring);
+}
+
+// Read a string array into `dst` rules (a plain string is not accepted).
+static void cfg_rules(cJSON *obj, const char *key,
+                      char dst[][MANGOBAR_TRAY_RULE_LEN], int max,
+                      int *count) {
+  cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
+  if (!cJSON_IsArray(v))
+    return;
+  *count = 0;
+  cJSON *it;
+  cJSON_ArrayForEach(it, v) {
+    if (*count >= max)
+      break;
+    if (cJSON_IsString(it) && it->valuestring[0])
+      cfg_set(dst[(*count)++], MANGOBAR_TRAY_RULE_LEN, it->valuestring);
+  }
 }
 
 static void cfg_icons(cJSON *obj, const char *key, char icons[][16],
@@ -257,13 +275,15 @@ static const char *module_internal_name(const char *name) {
   return name; // cpu, network, battery, keymode, keyboardlayout, tray...
 }
 
-// Convert {:L%H:%M} time format to strftime
+// Convert {:L%H:%M} (or {:%H:%M}) time format to strftime
 static void convert_clock_format(const char *in, char *out, size_t sz) {
   size_t o = 0;
   const char *p = in ? in : "";
   while (*p && o + 1 < sz) {
-    if (p[0] == '{' && p[1] == ':' && p[2] == 'L') {
-      p += 3;
+    if (p[0] == '{' && p[1] == ':') {
+      p += 2;
+      if (*p == 'L')
+        p++;
       while (*p && *p != '}' && o + 1 < sz)
         out[o++] = *p++;
       if (*p == '}')
@@ -365,10 +385,12 @@ static void set_module_actions(cJSON *m, const char *module) {
   set_action_smooth_threshold(module, m);
 }
 
-// "tooltip-format" (and "tooltip": false) for any module.
-static void cfg_tooltip(cJSON *m, const char *module) {
-  cJSON *f = cJSON_GetObjectItemCaseSensitive(m, "tooltip-format");
-  cJSON *t = cJSON_GetObjectItemCaseSensitive(m, "tooltip");
+// A module's tooltip format and its optional "off" switch, under the given
+// keys (off_key may be NULL for modules without a switch).
+static void cfg_tooltip_keys(cJSON *m, const char *module, const char *fmt_key,
+                             const char *off_key) {
+  cJSON *f = cJSON_GetObjectItemCaseSensitive(m, fmt_key);
+  cJSON *t = off_key ? cJSON_GetObjectItemCaseSensitive(m, off_key) : NULL;
   bool has_fmt = cJSON_IsString(f);
   bool off = cJSON_IsBool(t) && cJSON_IsFalse(t);
   cJSON *ml = cJSON_GetObjectItemCaseSensitive(m, "tooltip-max-length");
@@ -395,6 +417,11 @@ static void cfg_tooltip(cJSON *m, const char *module) {
     else
       cfg_set(tf->fmt, sizeof(tf->fmt), f->valuestring);
   }
+}
+
+// "tooltip-format" (and "tooltip": false) for any module.
+static void cfg_tooltip(cJSON *m, const char *module) {
+  cfg_tooltip_keys(m, module, "tooltip-format", "tooltip");
 }
 
 static void cfg_alt(cJSON *m, const char *module) {
@@ -766,8 +793,29 @@ static void parse_module_configs(cJSON *root) {
   m = cJSON_GetObjectItemCaseSensitive(root, "tray");
   if (cJSON_IsObject(m)) {
     parse_target->tray_icon_size = cfg_int(m, "icon-size", parse_target->tray_icon_size);
-    parse_target->tray_gap = cfg_int(m, "spacing", parse_target->tray_gap);
-    cfg_tooltip(m, "tray");
+    parse_target->tray_hide_empty =
+        cfg_bool(m, "hide-empty", parse_target->tray_hide_empty);
+    {
+      // "pinned-position": "left" | "right" (default); anything else keeps
+      // the current value.
+      const char *pos = cJSON_GetStringValue(
+          cJSON_GetObjectItemCaseSensitive(m, "pinned-position"));
+      if (pos && strcasecmp(pos, "left") == 0)
+        parse_target->tray_pinned_left = true;
+      else if (pos && strcasecmp(pos, "right") == 0)
+        parse_target->tray_pinned_left = false;
+    }
+    cfg_str(m, "format-open", parse_target->tray_fmt_open,
+            sizeof(parse_target->tray_fmt_open));
+    cfg_str(m, "format-closed", parse_target->tray_fmt_closed,
+            sizeof(parse_target->tray_fmt_closed));
+    cfg_rules(m, "pinned", parse_target->tray_pinned,
+              MANGOBAR_MAX_TRAY_RULES, &parse_target->tray_pinned_count);
+    cfg_rules(m, "hidden", parse_target->tray_hidden,
+              MANGOBAR_MAX_TRAY_RULES, &parse_target->tray_hidden_count);
+    // The tray has no tooltip of its own: its items (pinned icons and popup
+    // icons) do. They get a tooltip only when "item-tooltip-format" is set.
+    cfg_tooltip_keys(m, "tray", "item-tooltip-format", NULL);
   }
 
   m = cJSON_GetObjectItemCaseSensitive(root, "cpu");
@@ -850,7 +898,7 @@ static void parse_module_configs(cJSON *root) {
 
   m = cJSON_GetObjectItemCaseSensitive(root, "clock#time");
   if (cJSON_IsObject(m)) {
-    char tmp[128];
+    char tmp[128] = {0};
     cfg_str(m, "format", tmp, sizeof(tmp));
     if (tmp[0])
       convert_clock_format(tmp, parse_target->clock_time_format,
@@ -868,7 +916,7 @@ static void parse_module_configs(cJSON *root) {
 
   m = cJSON_GetObjectItemCaseSensitive(root, "clock#date");
   if (cJSON_IsObject(m)) {
-    char tmp[128];
+    char tmp[128] = {0};
     cfg_str(m, "format", tmp, sizeof(tmp));
     if (tmp[0])
       convert_clock_format(tmp, parse_target->clock_date_format,
@@ -886,7 +934,7 @@ static void parse_module_configs(cJSON *root) {
 
   m = cJSON_GetObjectItemCaseSensitive(root, "clock");
   if (cJSON_IsObject(m) && !cJSON_GetObjectItemCaseSensitive(root, "clock#time")) {
-    char tmp[128];
+    char tmp[128] = {0};
     cfg_str(m, "format", tmp, sizeof(tmp));
     if (tmp[0])
       convert_clock_format(tmp, parse_target->clock_time_format,
@@ -978,16 +1026,19 @@ static void defaults_into(MangoConfig *cfg) {
   snprintf(cfg->separator, sizeof(cfg->separator), "%s", " | ");
   cfg->tray_pad = 2;
   cfg->tray_gap = 4;
+  cfg->tray_hide_empty = true;
+  cfg->tray_pinned_left = false; // pinned icons right of the button
   snprintf(cfg->brightness_dev, sizeof(cfg->brightness_dev), "%s",
            "");
-  cfg->brightness_fmt[0] = '\0';
+  snprintf(cfg->brightness_fmt, sizeof(cfg->brightness_fmt), "%s", "{}%");
   cfg->brightness_scroll_step = 2.0;
   cfg->wireplumber_scroll_step = 5.0;
   cfg->wireplumber_max = 100.0;
+  snprintf(cfg->wireplumber_fmt, sizeof(cfg->wireplumber_fmt), "%s", "{}%");
   snprintf(cfg->layout_format, sizeof(cfg->layout_format), "%s", "{}");
   snprintf(cfg->title_format, sizeof(cfg->title_format), "%s", "{}");
-  snprintf(cfg->cpu_format, sizeof(cfg->cpu_format), "%s", "CPU:{}%");
-  snprintf(cfg->mem_format, sizeof(cfg->mem_format), "%s", "MEM:{}%");
+  snprintf(cfg->cpu_format, sizeof(cfg->cpu_format), "%s", "{}%");
+  snprintf(cfg->mem_format, sizeof(cfg->mem_format), "%s", "{}%");
   snprintf(cfg->mem_unit, sizeof(cfg->mem_unit), "GiB");
   snprintf(cfg->clock_time_format, sizeof(cfg->clock_time_format), "%s",
            "%H:%M");
@@ -999,9 +1050,10 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->mpd_retry_interval = 5;
   cfg->mpd_connect_timeout = 30;
   cfg->mpd_playing_interval = 1000;
-  // No formats by default: the module shows nothing until "format" is set;
-  // the per-state formats fall back to "format".
-  cfg->mpd_format[0] = cfg->mpd_format_paused[0] = '\0';
+  // Default format is the song title; the per-state formats fall back to
+  // "format" (stopped / disconnected therefore show an empty title).
+  snprintf(cfg->mpd_format, sizeof(cfg->mpd_format), "%s", "{title}");
+  cfg->mpd_format_paused[0] = '\0';
   cfg->mpd_format_stopped[0] = cfg->mpd_format_disconnected[0] = '\0';
   cfg->mpd_tooltip_paused[0] = cfg->mpd_tooltip_stopped[0] =
       cfg->mpd_tooltip_disconnected[0] = '\0';
@@ -1013,7 +1065,7 @@ static void defaults_into(MangoConfig *cfg) {
   snprintf(cfg->keyboardlayout_format, sizeof(cfg->keyboardlayout_format),
            "%s", "{}");
   snprintf(cfg->network_format, sizeof(cfg->network_format), "%s",
-           "{ifname}");
+           "{type}");
   cfg->network_format_disconnected[0] = '\0';
   cfg->network_icon_wifi[0] = cfg->network_icon_ethernet[0] =
       cfg->network_icon_disconnected[0] = '\0';

@@ -17,6 +17,32 @@ struct MangobarMenu {
   bool has_layout;
 };
 
+// DBusMenu labels carry GTK/Qt style mnemonics: "_File" marks "F" as the
+// access key and "__" is a literal underscore. Drop the markers and keep the
+// text: "_Show/Hide" -> "Show/Hide", "E_xit" -> "Exit", "a__b" -> "a_b".
+// Every lone "_" is removed (GTK honours only the first, a stray later one is
+// never meant to be shown), including a trailing one. Underscore is ASCII and
+// never part of a UTF-8 multibyte sequence, so a byte scan is safe.
+static char *strip_mnemonic(const char *s) {
+  size_t len = strlen(s);
+  char *out = malloc(len + 1);
+  if (!out)
+    return NULL;
+  char *w = out;
+  for (const char *r = s; *r; r++) {
+    if (*r == '_') {
+      if (r[1] == '_') { // escaped literal underscore
+        *w++ = '_';
+        r++;
+      }
+      continue; // lone underscore: mnemonic marker
+    }
+    *w++ = *r;
+  }
+  *w = '\0';
+  return out;
+}
+
 static void free_node(MangobarMenuNode *n) {
   if (!n)
     return;
@@ -90,7 +116,7 @@ static int parse_node(sd_bus_message *msg, MangobarMenuNode **out) {
       char *s = NULL;
       if (sd_bus_message_read(msg, "s", &s) >= 0 && s) {
         free(n->label);
-        n->label = strdup(s);
+        n->label = strip_mnemonic(s);
       }
     } else if (strcmp(key, "type") == 0) {
       char *s = NULL;
@@ -202,6 +228,40 @@ void menu_refresh(MangobarMenu *m) {
                            layout_callback, m, "iias", 0, -1, NULL);
 }
 
+static bool node_is_sep(const MangobarMenuNode *n) {
+  return n->type && strcmp(n->type, "separator") == 0;
+}
+
+// A real (labelled) visible item.
+static bool node_is_real(const MangobarMenuNode *n) {
+  return n->visible && !node_is_sep(n) && n->label && *n->label;
+}
+
+// Whether children[i] of `p` is listed: labelled items, plus separators that
+// sit between two listed items (leading, trailing and doubled ones are hidden).
+static bool node_shown(const MangobarMenuNode *p, int i) {
+  const MangobarMenuNode *n = p->children[i];
+  if (!n->visible)
+    return false;
+  if (!node_is_sep(n))
+    return node_is_real(n);
+  for (int j = i - 1; j >= 0; j--) {
+    const MangobarMenuNode *q = p->children[j];
+    if (!q->visible)
+      continue;
+    if (node_is_sep(q))
+      return false;
+    if (node_is_real(q))
+      goto before;
+  }
+  return false;
+before:
+  for (int j = i + 1; j < p->child_count; j++)
+    if (node_is_real(p->children[j]))
+      return true;
+  return false;
+}
+
 bool menu_has_items(MangobarMenu *m) {
   return m && m->has_layout && m->current &&
          menu_visible_count(m) > 0;
@@ -212,8 +272,7 @@ int menu_visible_count(MangobarMenu *m) {
     return 0;
   int count = 0;
   for (int i = 0; i < m->current->child_count; i++) {
-    const MangobarMenuNode *n = m->current->children[i];
-    if (n->visible && n->label && *n->label)
+    if (node_shown(m->current, i))
       count++;
   }
   return count;
@@ -224,11 +283,10 @@ const MangobarMenuNode *menu_visible_node(MangobarMenu *m, int idx) {
     return NULL;
   int found = -1;
   for (int i = 0; i < m->current->child_count; i++) {
-    const MangobarMenuNode *n = m->current->children[i];
-    if (n->visible && n->label && *n->label) {
+    if (node_shown(m->current, i)) {
       found++;
       if (found == idx)
-        return n;
+        return m->current->children[i];
     }
   }
   return NULL;
@@ -239,8 +297,7 @@ int menu_node_visible_count(const MangobarMenuNode *node) {
     return 0;
   int count = 0;
   for (int i = 0; i < node->child_count; i++) {
-    const MangobarMenuNode *n = node->children[i];
-    if (n->visible && n->label && *n->label)
+    if (node_shown(node, i))
       count++;
   }
   return count;
@@ -252,11 +309,10 @@ const MangobarMenuNode *menu_node_visible_node(const MangobarMenuNode *node,
     return NULL;
   int found = -1;
   for (int i = 0; i < node->child_count; i++) {
-    const MangobarMenuNode *n = node->children[i];
-    if (n->visible && n->label && *n->label) {
+    if (node_shown(node, i)) {
       found++;
       if (found == idx)
-        return n;
+        return node->children[i];
     }
   }
   return NULL;

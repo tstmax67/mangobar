@@ -359,13 +359,76 @@ static uint32_t text_metrics_w(const char *weight, double size,
   return text_metrics_font(f ? f : font, text, min_x, max_x);
 }
 
-// Slight extra glyph thickness for all text and icons, to approximate the
-// heavier look of Pango/Cairo rendering (fcft draws a bit thinner). The glyph
-// coverage is re-composited shifted by 1px right and 1px down at low opacity,
-// i.e. a fractional stroke increase. 0 disables; 0xFFFF is a full 1px smear.
-#ifndef MANGOBAR_GLYPH_THICKEN
-#define MANGOBAR_GLYPH_THICKEN 0x7000
+// ---------- Perceptual glyph weight ----------
+// The old approach re-composited every glyph shifted by 1px right/down. That
+// was blind to colour, font and size: it smeared stems asymmetrically (noise),
+// and light-on-dark text, which already looks heavier (irradiation), came out
+// bloated. Instead the glyph *coverage* is remapped through a curve
+//     cov' = cov ^ gamma,   gamma = BIAS * exp(WEIGHT * (L_fg - L_bg))
+// Geometry never moves, so it is independent of font-family / size / scale.
+//   L_fg > L_bg (light text, dark box): gamma > 1 -> edges thinned
+//   L_fg < L_bg (dark text, light box): gamma < 1 -> edges firmed up
+// and the effect fades to nothing as fg and bg approach each other.
+//   MANGOBAR_GLYPH_WEIGHT  strength of the polarity correction (0 = off)
+//   MANGOBAR_GLYPH_BIAS    overall weight for every colour (<1 heavier,
+//                          >1 lighter; 1.0 = neutral)
+#ifndef MANGOBAR_GLYPH_WEIGHT
+#define MANGOBAR_GLYPH_WEIGHT 0.5f
 #endif
+#ifndef MANGOBAR_GLYPH_BIAS
+#define MANGOBAR_GLYPH_BIAS 0.7f
+#endif
+
+static float color_luma(const pixman_color_t *c) {
+  return (0.2126f * c->red + 0.7152f * c->green + 0.0722f * c->blue) / 65535.f;
+}
+
+// Fills lut[] for a fg/bg lightness pair (bg_color may be NULL or fully
+// transparent: assume the opposite polarity of fg). Rebuilt only on change.
+static const uint8_t *glyph_lut(const pixman_color_t *fg_color,
+                                const pixman_color_t *bg_color) {
+  static uint8_t lut[256];
+  static float last_fg = -1.f, last_bg = -1.f;
+  float fl = color_luma(fg_color);
+  float bl = (bg_color && bg_color->alpha) ? color_luma(bg_color)
+                                           : (fl < 0.5f ? 1.f : 0.f);
+  if (fl == last_fg && bl == last_bg)
+    return lut;
+  last_fg = fl;
+  last_bg = bl;
+  float gamma = MANGOBAR_GLYPH_BIAS * expf(MANGOBAR_GLYPH_WEIGHT * (fl - bl));
+  for (int i = 0; i < 256; i++)
+    lut[i] = (uint8_t)(powf(i / 255.f, gamma) * 255.f + 0.5f);
+  return lut;
+}
+
+// Coverage of `g` remapped through `lut`, in a reusable scratch image.
+// Returns NULL (caller uses g->pix as is) for non-a8 / empty glyphs.
+static pixman_image_t *glyph_remap(const struct fcft_glyph *g,
+                                   const uint8_t *lut) {
+  static uint8_t *scratch;
+  static size_t scratch_sz;
+  if (g->width <= 0 || g->height <= 0 ||
+      pixman_image_get_format(g->pix) != PIXMAN_a8)
+    return NULL;
+  int w = g->width, h = g->height;
+  int dst_stride = (w + 3) & ~3; // pixman wants 4-byte aligned rows
+  size_t need = (size_t)dst_stride * h;
+  if (need > scratch_sz) {
+    uint8_t *n = realloc(scratch, need);
+    if (!n)
+      return NULL;
+    scratch = n;
+    scratch_sz = need;
+  }
+  const uint8_t *src = (const uint8_t *)pixman_image_get_data(g->pix);
+  int src_stride = pixman_image_get_stride(g->pix);
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+      scratch[(size_t)y * dst_stride + x] = lut[src[(size_t)y * src_stride + x]];
+  return pixman_image_create_bits(PIXMAN_a8, w, h, (uint32_t *)scratch,
+                                  dst_stride);
+}
 
 static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
                           pixman_image_t *fg, pixman_image_t *fg_mask,
@@ -386,6 +449,7 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
     dy = (uint32_t)((int32_t)dy + ((df->ascent - df->descent) -
                                    (ref->ascent - ref->descent)) / 2);
   }
+  const uint8_t *lut = fg_color ? glyph_lut(fg_color, bg_color) : NULL;
   uint32_t dmax = max_x * scale;
   uint32_t dbuf = buf_h * scale;
   // x is the glyph-box left; pen starts minus the first glyph's left bearing
@@ -421,21 +485,12 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
       }
       pixman_image_t *mask = pixman_image_create_solid_fill(
           &(pixman_color_t){0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF});
-      pixman_image_composite32(PIXMAN_OP_OVER, g->pix, mask, fg_mask, 0, 0, 0,
-                               0, gx, (int32_t)dy - g->y, g->width, g->height);
-      if (MANGOBAR_GLYPH_THICKEN &&
-          pixman_image_get_format(g->pix) != PIXMAN_a8r8g8b8) {
-        const uint16_t a = MANGOBAR_GLYPH_THICKEN;
-        pixman_image_t *wm = pixman_image_create_solid_fill(
-            &(pixman_color_t){a, a, a, a});
-        pixman_image_composite32(PIXMAN_OP_OVER, g->pix, wm, fg_mask, 0, 0, 0,
-                                 0, gx + 1, (int32_t)dy - g->y, g->width,
-                                 g->height);
-        pixman_image_composite32(PIXMAN_OP_OVER, g->pix, wm, fg_mask, 0, 0, 0,
-                                 0, gx, (int32_t)dy - g->y + 1, g->width,
-                                 g->height);
-        pixman_image_unref(wm);
-      }
+      pixman_image_t *cov = glyph_remap(g, lut); // NULL -> raw coverage
+      pixman_image_composite32(PIXMAN_OP_OVER, cov ? cov : g->pix, mask,
+                               fg_mask, 0, 0, 0, 0, gx, (int32_t)dy - g->y,
+                               g->width, g->height);
+      if (cov)
+        pixman_image_unref(cov);
       pixman_image_unref(mask);
     }
     if (bg && bg_color)

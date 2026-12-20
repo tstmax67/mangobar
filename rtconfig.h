@@ -10,6 +10,8 @@
 #define MANGOBAR_MAX_MODULES 64
 #define MANGOBAR_MAX_CUSTOM 64
 #define MANGOBAR_MAX_BATTERIES 16
+#define MANGOBAR_MAX_TRAY_RULES 32
+#define MANGOBAR_TRAY_RULE_LEN 64
 #define MANGOBAR_MAX_ALTS 128
 #define MANGOBAR_MAX_TOOLTIPS 128
 #define MANGOBAR_MAX_ICONS 64
@@ -152,6 +154,17 @@ typedef struct {
   int tray_pad;
   int tray_gap;
   int tray_icon_size; // 0 = auto from bar height
+  bool tray_hide_empty; // hide the button while the popup has no icons
+  bool tray_pinned_left; // pinned icons left of the button (false = right)
+  char tray_fmt_open[32];   // button text while the popup is open ("" = auto)
+  char tray_fmt_closed[32]; // button text while closed ("" = auto)
+  // Item patterns (matched against the SNI Id / Title, case-insensitive,
+  // `*` and `?` wildcards). Pinned items stay in the bar instead of the popup;
+  // hidden items are shown nowhere (hidden wins over pinned).
+  char tray_pinned[MANGOBAR_MAX_TRAY_RULES][MANGOBAR_TRAY_RULE_LEN];
+  int tray_pinned_count;
+  char tray_hidden[MANGOBAR_MAX_TRAY_RULES][MANGOBAR_TRAY_RULE_LEN];
+  int tray_hidden_count;
   char brightness_dev[64];
   char brightness_fmt[64];
   double brightness_scroll_step; // percentage points per scroll tick

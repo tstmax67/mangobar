@@ -26,6 +26,8 @@ typedef struct {
 
 struct MangobarTrayItem {
   char *watcher_id;
+  char *name;  // SNI "Id"
+  char *title; // SNI "Title"
   char *service;
   char *path;
   const char *interface;
@@ -639,6 +641,8 @@ static void destroy_sni(MangobarTrayItem *sni) {
   if (sni->icon)
     pixman_image_unref(sni->icon);
   free(sni->watcher_id);
+  free(sni->name);
+  free(sni->title);
   free(sni->service);
   free(sni->path);
   free(sni->status);
@@ -805,7 +809,8 @@ static int get_property_callback(sd_bus_message *msg, void *data,
     if (*type == 's' || *type == 'o')
       *(char **)dest = strdup(*(char **)dest);
   }
-  if (strcmp(prop, "Status") == 0 ||
+  if (strcmp(prop, "Status") == 0 || strcmp(prop, "Id") == 0 ||
+      strcmp(prop, "Title") == 0 ||
       (sni->status && (sni->status[0] == 'N' ? prop[0] == 'A'
                                              : strncmp(prop, "Icon", 4) == 0)))
     sni_dirty(sni);
@@ -895,6 +900,8 @@ static MangobarTrayItem *create_sni(char *id, MangobarTray *tray) {
     sni->interface = "org.kde.StatusNotifierItem";
     sni_get_property_async(sni, "IconThemePath", "s", &sni->icon_theme_path);
   }
+  sni_get_property_async(sni, "Id", "s", &sni->name);
+  sni_get_property_async(sni, "Title", "s", &sni->title);
   sni_get_property_async(sni, "Status", "s", &sni->status);
   sni_get_property_async(sni, "IconName", "s", &sni->icon_name);
   sni_get_property_async(sni, "IconPixmap", NULL, NULL);
@@ -1336,6 +1343,12 @@ MangobarTrayItem **tray_visible_items(MangobarTray *tray, int *count) {
 
 const char *tray_item_id(MangobarTrayItem *item) {
   return item ? item->watcher_id : NULL;
+}
+const char *tray_item_name(MangobarTrayItem *item) {
+  return item ? item->name : NULL;
+}
+const char *tray_item_title(MangobarTrayItem *item) {
+  return item ? item->title : NULL;
 }
 pixman_image_t *tray_item_icon(MangobarTrayItem *item) {
   return item ? item->icon : NULL;

@@ -33,7 +33,7 @@ away.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `format` | string | `{icon} {ifname}` | Normal format |
+| `format` | string | `{type}` | Normal format |
 | `format-alt` | string | — | Speed format; toggled by left click |
 | `format-wifi` | string | — | Format used while connected over wifi (e.g. `{signal} {ssid}`); falls back to `format` |
 | `format-ethernet` | string | — | Format used while connected over ethernet; falls back to `format` |

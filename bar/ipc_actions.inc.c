@@ -438,6 +438,11 @@ static void dispatch_pointer_event(Bar *bar, double x, double y,
   for (int i = 0; i < bar->hotspot_count; i++) {
     Hotspot *h = &bar->hotspots[i];
     if (x >= h->x1 && x < h->x2) {
+      if (strcmp(h->module, "tray") == 0) {
+        if (button == BTN_LEFT)
+          tray_popup_toggle(bar, (h->x1 + h->x2) / 2.0);
+        return;
+      }
       handle_module_action(bar, h->module, h->tag, button);
       return;
     }

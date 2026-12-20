@@ -14,28 +14,48 @@
 /* ==================== Font ==================== */
 /* font-size / font-weight (the family is "font" in config.jsonc). */
 * {
-    font-size: 20px;
+    font-size: 12px;
     font-weight: bold;
+    color: #111111;
+    border-radius: 0;
+    padding: 0;
+    margin: 0;
+    width: auto;
+    min-width: 0;
+    max-width: auto;
 }
 
-/* "#bar *" styles the containers (#modules-left / -center / -right), not the
- * modules, so the module defaults are set per container. */
+/* 4px between the modules of each container (the #workspaces tag group keeps
+ * its own gap). */
+#modules-left, #modules-center, #modules-right {
+    gap: 4px;
+}
+
+/* `*` reaches every box that supports a property (modules, #tooltip, #menu,
+ * #menuitem, #tray-popup, #tray-item, #tray-popup-item, tags, workspaces);
+ * the popup / tooltip offset from the bar is a margin `*` does not cover. */
+#tooltip {
+    margin-top: 4px;
+    padding: 5px;
+}
+#tray-popup {
+    margin-top: 4px;
+    padding: 0;
+}
+
+/* "#bar *" styles the containers, not the modules, so the module defaults
+ * are set per container (tags keep their own state colors below). */
 #modules-left *, #modules-center *, #modules-right * {
-    color: #ebdbb2;
-    background-color: #504945;
-    padding: 0px 10px;
+    color: #111111;
+    background-color: #7bafe2;
+    padding: 6px;
 }
 
 #bar {
-    background: none;
+    background-color: #111111;
 }
 #bar.sel {
-    background: none;
-}
-
-#tags {
-    padding: 0px 13px;
-    margin: 0px 2px;
+    background-color: #111111;
 }
 
 #tags.active {
@@ -58,100 +78,89 @@
 /* Overview mode */
 #overview {
     background-color: #83a598;
-    color: #1b1a1a;
 }
 
 /* Layout symbol */
 #layout {
-    padding: 0px 12px;
     background-color: #bd788a;
-    color: #111111;
 }
 
 /* Window title */
 #title {
     background-color: #bd788a;
-    color: #111111;
 }
 
 /* Right-side system modules */
 #clock {
     background-color: #c4b595;
-    color: #1b1a1a;
 }
 /* Date module (clock#date), separate from time */
 #clock.date {
     background-color: #b8bb26;
-    color: #1b1a1a;
 }
 #cpu {
-    padding: 0px 15px;
-    background-color: #c4b595;
-    color: #1b1a1a;
+    background-color: #f05469;
 }
 #mem {
-    background-color: #83a598;
-    color: #1b1a1a;
+    background-color: #f0c674;;
 }
 #brightness {
     background-color: #d3869b;
-    color: #1b1a1a;
+}
+#mpd {
+    background-color: #464646;
+    padding: 9px;
 }
 #wireplumber {
     background-color: #d19e27;
-    color: #1b1a1a;
 }
 #wireplumber.muted {
     background-color: #504945;
-    color: #a89984;
 }
 #wireplumber.disconnected {
     background-color: #3c3836;
-    color: #7c6f64;
 }
 #network {
-    background-color: #b8bb26;
-    color: #1b1a1a;
-}
-#network.disconnected {
-    background-color: #fb4934;
-    color: #1b1a1a;
+    background-color: #d893e6;
 }
 #battery {
-    background-color: #83a598;
-    color: #1b1a1a;
+    background-color: #5cd57d;
 }
 #keymode {
     background-color: #83a598;
-    color: #1b1a1a;
 }
 #keyboardlayout {
     background-color: #bd788a;
-    color: #1b1a1a;
-}
-
-/* Custom modules use #custom-<name> (e.g. custom/power -> #custom-power) */
-#custom-power {
-    margin: 0px 5px;
-    background-color: #90AD9D;
-    color: #000000;
 }
 
 #tray {
-    background-color: #6B645A;
-    padding: 0px 15px;
+    padding: 11px;
+    background-color: #464646;
+    color: #ffffff;
+}
+/* Pinned items draw no background of their own (a #tray-item rule also stops
+ * #tray from painting a box behind them; #tray is then just the popup button). */
+#tray-item {
+    background: none;
+    padding: 0;
+}
+#tray-popup {
+    background-color: #303030;
+}
+#tray-popup-item {
+    background-color: #303030;
 }
 
+/* Context menus (tray items): dark GTK look; text, radius and padding come
+ * from `*` above. */
 menu {
-    background-color: #201B14;
-    border-color: #ebdbb2;
-    border-radius: 10px;
-    font-size: 14px;
+    background-color: #303030;
+    border-color: #1b1b1b;
+    font-size: 12px;
 }
 menuitem {
-    color: #ebdbb2;
+    color: #ffffff;
 }
 menuitem:hover {
-    color: #1b1a1a;
-    background-color: #b8bb26;
+    background-color: #494949;
 }

@@ -24,6 +24,8 @@ typedef struct {
   int ml, top;             // box left offset inside the surface; surface top margin
   int dx0, dx1, dh;        // previously drawn box (damage on the next swap)
   bool cfg_pending;        // a resize commit is waiting for its configure
+  bool for_popup;          // belongs to an icon of the tray popup, not the bar
+  int below;               // for_popup: bottom edge of the popup (output-local)
 } Tooltip;
 static Tooltip tip;
 
@@ -49,10 +51,21 @@ static const MangoTooltipFormat *tooltip_cfg(const char *module) {
   return NULL;
 }
 
+// Expand the tray "item-tooltip-format" for one item.
+static void tray_item_tooltip(const char *fmt, MangobarTrayItem *ti,
+                              const char *id, char *out, size_t n) {
+  const char *tname = ti && tray_item_name(ti) ? tray_item_name(ti) : "";
+  const char *ttitle = ti && tray_item_title(ti) ? tray_item_title(ti) : "";
+  const FmtArg a[] = {{"{id}", id}, {"{name}", tname},
+                      {"{title}", ttitle}, {"{}", id}};
+  format_expand(fmt, a, LENGTH(a), out, n);
+}
+
 // Build the tooltip text for a module; returns false when there is none.
 // A module only gets a tooltip when it has "tooltip-format", except clock,
-// title and network, which keep a built-in default. "tooltip": false
-// disables any of them.
+// title and network, which keep a built-in default. "tooltip": false disables any of them.
+// The tray is the exception: only its items have one,
+// shown when "item-tooltip-format" is set.
 static bool tooltip_text_raw(Bar *bar, const Hotspot *h, char *out, size_t n) {
   const char *m = h->module;
   if (bar->profile)
@@ -134,13 +147,17 @@ static bool tooltip_text_raw(Bar *bar, const Hotspot *h, char *out, size_t n) {
   } else if (!strcmp(m, "tray")) {
     if (!fmt)
       return false;
-    const FmtArg a[] = {{"{id}", h->text}, {"{}", h->text}};
-    format_expand(fmt, a, LENGTH(a), out, n);
+    // Only items have a tooltip. The popup button's hotspot text is its arrow
+    // glyph, not an item id, so it names no item and gets none.
+    MangobarTrayItem *one = find_tray_item(h->text);
+    if (!one)
+      return false;
+    tray_item_tooltip(fmt, one, h->text, out, n);
   } else if (!strcmp(m, "clock") || !strcmp(m, "clock.date")) {
     time_t t = time(NULL);
     struct tm tmv;
     localtime_r(&t, &tmv);
-    strftime(out, n, fmt ? fmt : "%A, %d %B %Y\n%H:%M:%S", &tmv);
+    format_time(out, n, fmt ? fmt : "%A, %d %B %Y\n%H:%M:%S", &tmv);
   } else if (!strcmp(m, "title")) {
     if (fmt) {
       const FmtArg a[] = {{"{appid}", bar->appid}, {"{title}", bar->title},
@@ -453,18 +470,26 @@ static void tooltip_layout(Bar *bar) {
   }
   tip.height = th + tip.pad_t + tip.pad_b;
   int bar_h = bar->logical_h ? (int)bar->logical_h : (int)(bar->height / tip.scale);
-  int ml = tip.x - (int)tip.width / 2;
-  if (ml + (int)tip.width > bar->out_w)
-    ml = bar->out_w - (int)tip.width;
+  // margin-top / -left / -right offset the box like #tray-popup's do
+  int mt = pst.margin_top_set ? pst.margin_top : TOOLTIP_GAP;
+  int mlf = pst.margin_left_set ? pst.margin_left : 0;
+  int mrt = pst.margin_right_set ? pst.margin_right : 0;
+  int ml = tip.x - (int)tip.width / 2 + mlf - mrt;
+  if (ml + (int)tip.width > bar->out_w - mrt)
+    ml = bar->out_w - mrt - (int)tip.width;
+  if (ml < mlf)
+    ml = mlf;
   if (ml < 0)
     ml = 0;
   tip.ml = ml;
-  tip.top = bar_h + TOOLTIP_GAP;
+  tip.top = (tip.for_popup ? tip.below : bar_h) + mt;
 }
 
 static void tooltip_show(void) {
-  if (!tip.bar || !tip.bar->wl_output || popup.open || tip.surface)
+  if (!tip.bar || !tip.bar->wl_output || tip.surface)
     return;
+  if (tip.for_popup ? !tray_popup_is_open() : popup.open)
+    return; // bar tooltips wait for the popup to close; popup ones need it open
   Bar *bar = tip.bar;
   tooltip_layout(bar);
   tip.surf_w = (uint32_t)(bar->out_w > 0 ? bar->out_w : 0);
@@ -497,7 +522,7 @@ static void tooltip_show(void) {
 // the same surface. Only a size/margin change (rare) touches layer state.
 static bool tooltip_swap(Bar *bar) {
   if (!tip.surface || !tip.layer_surface || !tip.shown || tip.bar != bar ||
-      popup.open || !bar->wl_output)
+      (tip.for_popup ? !tray_popup_is_open() : popup.open) || !bar->wl_output)
     return false;
   tooltip_layout(bar);
   uint32_t need_w = (uint32_t)(bar->out_w > 0 ? bar->out_w : 0);
@@ -593,6 +618,51 @@ static void tooltip_motion(Bar *bar, double x) {
   snprintf(tip.key, sizeof(tip.key), "%s", key);
   snprintf(tip.text, sizeof(tip.text), "%s", text);
   tip.since = now_ms();
+}
+
+// Pointer over icon `idx` of the tray popup (-1 = none): its tooltip opens
+// just below the popup, centered on the icon.
+static void tooltip_popup_item(int idx) {
+  Bar *bar = popup.bar;
+  char key[64] = "", text[512] = "";
+  int cx = 0;
+  if (idx >= 0 && bar && tray_popup_is_open()) {
+    popup_use_cfg();
+    int n = 0;
+    MangobarTrayItem **items = tray_items(TRAY_IN_POPUP, &n);
+    const char *id = idx < n ? tray_item_id(items[idx]) : NULL;
+    if (id && *id) {
+      Hotspot th = {.tag = -1};
+      snprintf(th.module, sizeof(th.module), "tray");
+      snprintf(th.text, sizeof(th.text), "%s", id);
+      if (tooltip_text(bar, &th, text, sizeof(text))) {
+        snprintf(key, sizeof(key), "tray#%s", id);
+        int pitch = popup.cell + popup.gap;
+        cx = popup.margin_left + popup.ox + (idx % popup.cols) * pitch +
+             popup.cell / 2;
+      }
+    }
+  }
+  if (!key[0]) {
+    tooltip_hide();
+    return;
+  }
+  if (tip.bar == bar && tip.for_popup && !strcmp(tip.key, key))
+    return; // same icon: keep the pending / shown tooltip
+  bool shown = tip.surface && tip.shown && tip.bar == bar && tip.for_popup;
+  if (!shown)
+    tooltip_hide();
+  tip.bar = bar;
+  tip.for_popup = true;
+  tip.below = popup.top_y + (int)popup.height;
+  tip.x = cx;
+  snprintf(tip.module, sizeof(tip.module), "tray");
+  snprintf(tip.key, sizeof(tip.key), "%s", key);
+  snprintf(tip.text, sizeof(tip.text), "%s", text);
+  if (shown) // moving between icons: swap the content in place
+    tooltip_swap(bar);
+  else
+    tip.since = now_ms();
 }
 
 static bool tooltip_pending(void) { return tip.since && !tip.surface; }

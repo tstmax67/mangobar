@@ -219,7 +219,7 @@ default for all modules (default `0`, unlimited).
 
 `clock` / `clock#date` uses the same `{:%...}` syntax as `format`. `tags` adds
 `{tag}` and `{state}` (`active`, `occupied`, `empty`, `urgent`, `overview`),
-`title` adds `{appid}`, `tray` has `{id}`, and custom modules have `{text}`.
+`title` adds `{appid}`, and custom modules have `{text}`. `tray` has no `tooltip-format`: its items use `item-tooltip-format` (with `{id}`, `{name}` and `{title}`), see [Tray](modules/tray.md).
 
 Only `clock`, `window` and `network` show a built-in tooltip by default;
 all other modules only display it when `tooltip-format` is set.

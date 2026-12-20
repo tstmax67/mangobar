@@ -33,6 +33,20 @@ static void format_expand(const char *fmt, const FmtArg *args, size_t nargs,
   out[o] = '\0';
 }
 
+// strftime() into `dst`. When strftime returns 0 (empty format, or the result
+// does not fit) the buffer contents are undefined, which showed up as garbage
+// characters in the clock; always leave a valid (possibly empty) string.
+static void format_time(char *dst, size_t n, const char *fmt,
+                        const struct tm *tm) {
+  if (n == 0)
+    return;
+  dst[0] = '\0';
+  if (!fmt || !*fmt || !tm)
+    return;
+  if (strftime(dst, n, fmt, tm) == 0)
+    dst[0] = '\0';
+}
+
 static void format_value_full(const char *fmt, const char *value,
                               const char *load, const char *icon, char *out,
                               size_t outsz) {

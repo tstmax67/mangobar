@@ -189,7 +189,8 @@ static void reload_all(bool do_cfg, bool do_css) {
   if (!do_css) {
     *nss = g_style_sheet; // style reload disabled/not requested: keep it
   } else if ((css_file = reload_css_file(base, css_buf, sizeof(css_buf)))) {
-    if (style_sheet_load(nss, css_file) != 0) {
+    style_sheet_parse(nss, default_style_css); // base; the user file overrides
+    if (style_sheet_load_over(nss, css_file) != 0) {
       fprintf(stderr, "mangobar: reload: cannot load css %s (keeping previous)\n",
               css_file);
       goto fail;

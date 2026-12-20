@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcft/fcft.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <getopt.h>
 #include <locale.h>
 #include "input-event-codes.h"
@@ -215,10 +216,11 @@ int main(int argc, char **argv) {
   } else if (style_find_default_path(css_buf, sizeof(css_buf)) == 0) {
     css_file = css_buf;
   }
+  // The built-in stylesheet is always the base; a user file only overrides it
+  style_sheet_parse(&g_style_sheet, default_style_css);
   if (css_file) {
-    style_sheet_load(&g_style_sheet, css_file);
+    style_sheet_load_over(&g_style_sheet, css_file);
   } else {
-    style_sheet_parse(&g_style_sheet, default_style_css);
     fprintf(stderr, "Using built-in default CSS\n");
   }
 

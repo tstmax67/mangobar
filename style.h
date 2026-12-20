@@ -78,6 +78,8 @@ typedef struct {
     int padding_bottom;
     int margin_left;
     int margin_right;
+    int margin_top;    // #tray-popup only
+    int margin_bottom; // #tray-popup only
     int gap; // space between children (containers, #workspaces)
     int radius; // corner radius; -1 = pill, >=0 explicit (0 = square)
     int min_width; // minimum module width
@@ -93,6 +95,7 @@ typedef struct {
     bool padding_bottom_set;
     bool margin_left_set;
     bool margin_right_set;
+    bool margin_top_set, margin_bottom_set;
     bool gap_set;
     bool radius_set;
     bool min_width_set;
@@ -146,6 +149,7 @@ typedef struct {
     int tip_font_size;
     char tip_font_family[128];
     char tip_font_weight[32];
+    bool user; // from the user stylesheet (always beats built-in rules)
     Style style;
 } StyleRule;
 
@@ -179,6 +183,7 @@ typedef struct {
     int match_count;
     bool match_width; // some rule has a width / min-width match()
     bool loaded;
+    bool has_user; // some rules come from a user stylesheet
 } StyleSheet;
 
 // Init style sheet (zeroed)
@@ -186,6 +191,12 @@ void style_sheet_init(StyleSheet *ss);
 
 // Load CSS from file; 0 on success, -1 on failure
 int style_sheet_load(StyleSheet *ss, const char *path);
+// Load `path` on top of the rules already in `ss` (the built-in sheet). User
+// rules are a layer above the built-in ones: every style is resolved over the
+// built-in rules first, then the user rules, so a user "#bar" beats the
+// built-in "#bar.sel" and a user "#custom-module" beats a built-in
+// "#modules-left *".
+int style_sheet_load_over(StyleSheet *ss, const char *path);
 // Files read by the last style_sheet_load(): the sheet itself plus every
 // @import. Paths are tilde-expanded.
 int style_loaded_file_count(void);

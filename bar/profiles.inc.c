@@ -314,10 +314,14 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     Style ws_own =
         style_resolve_module_only(&g_style_sheet, "workspaces", NULL);
     apply_css_resolved(w, style_overlay(&ws_star, &ws_own));
+    // The group is always as wide as its tag buttons: width / min-width /
+    // max-width (and match()) are silently ignored on #workspaces.
+    w->width = w->min_width = w->max_width = 0;
+    w->width_match = w->min_width_match = 0;
+    w->match_dim = false;
     rt->ws_group = w->bg.alpha || w->bg_gradient || w->pad_l || w->pad_r ||
-                   w->margin_l || w->margin_r || w->width > 0 ||
-                   w->min_width > 0 || w->width_match || w->min_width_match ||
-                   w->pad_l_match || w->pad_r_match;
+                   w->margin_l || w->margin_r || w->pad_l_match ||
+                   w->pad_r_match;
     for (int i = 0; i < 4 && !rt->ws_group; i++)
       rt->ws_group = w->border_w[i] > 0;
     // "#modules-<side> #workspaces" / "#modules-<side> > #workspaces"

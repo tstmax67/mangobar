@@ -89,6 +89,7 @@ static void wl_pointer_leave(void *data, struct wl_pointer *wl_pointer,
   if (pointer_bar) {
     pointer_bar->hover_tag = -1;
     pointer_bar->hover_module[0] = '\0';
+    pointer_bar->hover_tray[0] = '\0';
     pointer_bar->redraw = true;
   }
   pointer_bar = NULL;
@@ -128,10 +129,30 @@ static void wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
                "%s", hm);
       pointer_bar->redraw = true;
     }
+    // Pinned tray icon under the pointer, for "#tray-item:hover"
+    char ht[128] = "";
+    for (int i = 0; i < pointer_bar->tray_hotspot_count; i++) {
+      const TrayHotspot *h = &pointer_bar->tray_hotspots[i];
+      const char *id = tray_item_id(h->item);
+      if (pointer_x >= h->x1 && pointer_x < h->x2 && id) {
+        snprintf(ht, sizeof(ht), "%s", id);
+        break;
+      }
+    }
+    if (strcmp(ht, pointer_bar->hover_tray) != 0) {
+      snprintf(pointer_bar->hover_tray, sizeof(pointer_bar->hover_tray), "%s",
+               ht);
+      pointer_bar->redraw = true;
+    }
   }
-  tooltip_motion(popup_pointer ? NULL : pointer_bar, pointer_x);
+  // Over the tray popup's icons the tooltip follows the hovered icon
+  // (update_icon_hover); anywhere else on a popup there is none.
+  if (!(popup_pointer && popup.icons))
+    tooltip_motion(popup_pointer ? NULL : pointer_bar, pointer_x);
   if (popup_pointer && pointer_on_sub) {
     update_submenu_hover(pointer_y);
+  } else if (popup_pointer && popup.icons) {
+    update_icon_hover(pointer_x, pointer_y);
   } else if (popup_pointer) {
     update_menu_hover(pointer_y);
   }
@@ -149,6 +170,8 @@ static void wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
   if (popup.open) {
     if (popup_pointer && pointer_on_sub && popup.sub_open) {
       menu_activate_submenu_row(popup.sub_hover);
+    } else if (popup_pointer && popup.icons) {
+      icon_activate(pointer_x, pointer_y, button);
     } else if (popup_pointer) {
       menu_activate_row(popup.hover);
     } else {
@@ -307,7 +330,9 @@ static void touch_activate_tap(void) {
                              touch_state.last_y, BTN_LEFT);
     break;
   case TOUCH_TARGET_MENU:
-    if (popup.open && touch_state.surface == popup.surface) {
+    if (popup.open && popup.icons && touch_state.surface == popup.surface) {
+      icon_activate(touch_state.last_x, touch_state.last_y, BTN_LEFT);
+    } else if (popup.open && touch_state.surface == popup.surface) {
       update_menu_hover(touch_state.last_y);
       if (popup.hover >= 0)
         menu_activate_row(popup.hover);

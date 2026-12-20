@@ -20,7 +20,7 @@ or set with `device`). Updates immediately on external changes via udev.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `format` | string | — | Display format (see placeholders) |
+| `format` | string | `{}%` | Display format (see placeholders) |
 | `icons` | string array | — | Nerd-font icons shown by brightness level |
 | `device` | string | auto | Backlight device under `/sys/class/backlight` |
 | `scroll-step` | number | `2` | Percentage points to change per wheel tick |
