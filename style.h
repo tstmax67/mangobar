@@ -10,6 +10,8 @@
 #define MANGOBAR_MAX_VARS 64
 // Distinct `match(#module)` targets in one style sheet (further ones are ignored)
 #define MANGOBAR_MAX_MATCH_IDS 16
+// match() dependency graphs use 32-bit adjacency masks (+1 synthetic node)
+_Static_assert(MANGOBAR_MAX_MATCH_IDS + 1 <= 32, "match() bitmask too small");
 
 #define MANGOBAR_MAX_TRANSITIONS 4
 #define MANGOBAR_MAX_KEYFRAMES 16
@@ -153,11 +155,14 @@ typedef struct {
     Style style;
 } StyleRule;
 
+// rules and keyframes are heap arrays, so a sheet costs what it uses: free it
+// with style_sheet_destroy(). A struct copy moves ownership of the arrays.
 typedef struct {
-    StyleRule rules[MANGOBAR_MAX_STYLE_RULES];
-    int rule_count;
-    Keyframes keyframes[MANGOBAR_MAX_KEYFRAMES];
-    int keyframes_count;
+    StyleRule *rules; // at most MANGOBAR_MAX_STYLE_RULES
+    int rule_count, rule_cap;
+    Keyframes *keyframes; // at most MANGOBAR_MAX_KEYFRAMES
+    int keyframes_count, keyframes_cap;
+    bool oom; // a rule or keyframes block was dropped: out of memory
     // Global font settings (last font-* wins)
     char font_family[128];
     double font_size; // 0 = unset
@@ -186,8 +191,10 @@ typedef struct {
     bool has_user; // some rules come from a user stylesheet
 } StyleSheet;
 
-// Init style sheet (zeroed)
+// Init style sheet (zeroed). Does not free: destroy a used sheet first.
 void style_sheet_init(StyleSheet *ss);
+// Free the sheet's arrays and zero it.
+void style_sheet_destroy(StyleSheet *ss);
 
 // Load CSS from file; 0 on success, -1 on failure
 int style_sheet_load(StyleSheet *ss, const char *path);
@@ -272,13 +279,13 @@ uint32_t style_over(uint32_t top, uint32_t bottom);
 // Fall back to the gradient's first color when no background color is set.
 void style_solid_bg(Style *s);
 
-// Build an fcft font string from CSS font settings.
+// Build a fontconfig font string from CSS font settings.
 // Returns fallback when no font is set. Static buffer.
 const char *style_font_string(const StyleSheet *ss, const char *fallback);
 // Copy `base` with its size=/pixelsize= set to `size` (0 = keep) times `scale`.
 void style_font_with_size(const char *base, double size, int scale, char *out,
                           size_t outsz);
-// Rewrite the style=/weight= parts of an fcft font name for another weight.
+// Rewrite the style=/weight= parts of a fontconfig font name for another weight.
 void style_font_with_weight(const char *base, const char *weight, char *out,
                             size_t outsz);
 

@@ -333,7 +333,7 @@ static void paint_module(Bar *bar, const char *module, int tag,
         text_x = x1 + il +
                  (align == 2 ? (inner - tw) / 2 : (inner - tw));
     }
-    draw_text(text, text_x, y, fg, fg_mask, NULL, &st->fg, &st->bg, max_x, buf_h,
+    draw_text(text, text_x, y, fg, fg_mask, &st->fg, &st->bg, max_x, buf_h,
               st->font_weight, st->font_size);
   }
 }

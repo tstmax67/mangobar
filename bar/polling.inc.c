@@ -62,6 +62,16 @@ static uint64_t bar_poll_hash(const Bar *b, const MangoConfig *cfg) {
 // per-module override wins, otherwise the global "sys-interval" applies.
 // Always returns at least 1 so callers can compare directly against it.
 static time_t last_slow_sec, last_batt_sec, last_clock_sec;
+static int g_ipc_retry_s = 2; // reconnect delay, backs off to 30 s
+static uint64_t g_last_tip_ms; // last live tooltip refresh
+#define TRAY_REFRESH_S 600 // safety net only: removals arrive as signals
+
+// Round a poll time down to a multiple of its interval so polled modules with
+// related intervals (1/2/5/10 s ...) become due in the same wakeup instead of
+// drifting apart and waking the process separately.
+static time_t tick_grid(time_t sec, int interval) {
+  return interval > 1 ? sec - sec % interval : sec;
+}
 static int effective_interval(int override_sec) {
   int base = g_config_set.profiles[0].config.sys_interval;
   if (base <= 0)
@@ -69,23 +79,149 @@ static int effective_interval(int override_sec) {
   return override_sec > 0 ? override_sec : base;
 }
 
-// Run a custom module command and store its (trimmed) output.
-static bool run_custom_module(MangoCustomModule *cm) {
-  if (!cm->enabled || !cm->exec[0])
-    return false;
-  FILE *fp = popen(cm->exec, "r");
-  if (!fp) {
-    cm->last_run_ms = now_ms();
-    return false;
+// ---- Custom modules run asynchronously: the command's stdout is a pipe in the
+// poll set, so a slow script never blocks drawing or input. A job that is still
+// running after CUSTOM_TIMEOUT_MS is killed (with its process group).
+#define CUSTOM_JOBS_MAX 8
+#define CUSTOM_TIMEOUT_MS 10000
+extern char **environ;
+typedef struct {
+  pid_t pid; // 0 = free slot
+  int fd;
+  size_t pi;
+  int ci;
+  size_t len;
+  uint64_t start_ms;
+  char exec[256];
+  char buf[256];
+} CustomJob;
+static CustomJob g_jobs[CUSTOM_JOBS_MAX];
+
+static CustomJob *custom_job_find(size_t pi, int ci) {
+  for (int i = 0; i < CUSTOM_JOBS_MAX; i++)
+    if (g_jobs[i].pid && g_jobs[i].pi == pi && g_jobs[i].ci == ci)
+      return &g_jobs[i];
+  return NULL;
+}
+
+static void custom_job_start(size_t pi, int ci, MangoCustomModule *cm) {
+  cm->last_run_ms = now_ms(); // paces the interval even if the spawn fails
+  CustomJob *j = NULL;
+  for (int i = 0; i < CUSTOM_JOBS_MAX && !j; i++)
+    if (!g_jobs[i].pid)
+      j = &g_jobs[i];
+  if (!j)
+    return;
+  int p[2];
+  if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0)
+    return;
+  posix_spawn_file_actions_t fa;
+  posix_spawnattr_t at;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+  posix_spawnattr_init(&at);
+  sigset_t none, def;
+  sigemptyset(&none);
+  sigemptyset(&def);
+  sigaddset(&def, SIGCHLD); // we ignore SIGCHLD; the shell must not inherit it
+  posix_spawnattr_setsigmask(&at, &none);
+  posix_spawnattr_setsigdefault(&at, &def);
+  posix_spawnattr_setpgroup(&at, 0);
+  posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
+                                    POSIX_SPAWN_SETPGROUP);
+  char *argv[] = {"sh", "-c", cm->exec, NULL};
+  pid_t pid;
+  int rc = posix_spawn(&pid, "/bin/sh", &fa, &at, argv, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&at);
+  close(p[1]);
+  if (rc != 0) {
+    close(p[0]);
+    return;
   }
-  size_t n = fread(cm->output, 1, sizeof(cm->output) - 1, fp);
-  pclose(fp);
-  while (n > 0 && (cm->output[n - 1] == '\n' || cm->output[n - 1] == '\r' ||
-                   cm->output[n - 1] == ' ' || cm->output[n - 1] == '\t'))
+  j->pid = pid;
+  j->fd = p[0];
+  j->pi = pi;
+  j->ci = ci;
+  j->len = 0;
+  j->start_ms = cm->last_run_ms;
+  snprintf(j->exec, sizeof(j->exec), "%s", cm->exec);
+}
+
+// Store a finished job's output. Returns true when the module text changed.
+// The config may have been reloaded meanwhile: only apply to the same command.
+static bool custom_job_finish(CustomJob *j) {
+  size_t n = j->len;
+  while (n > 0 && (j->buf[n - 1] == '\n' || j->buf[n - 1] == '\r' ||
+                   j->buf[n - 1] == ' ' || j->buf[n - 1] == '\t'))
     n--;
-  cm->output[n] = '\0';
-  cm->last_run_ms = now_ms();
-  return true;
+  j->buf[n] = '\0';
+  bool changed = false;
+  if (j->pi < g_config_set.count) {
+    MangoConfig *cfg = &g_config_set.profiles[j->pi].config;
+    if (j->ci < cfg->custom_count) {
+      MangoCustomModule *cm = &cfg->customs[j->ci];
+      if (cm->enabled && !strcmp(cm->exec, j->exec) &&
+          strcmp(cm->output, j->buf) != 0) {
+        snprintf(cm->output, sizeof(cm->output), "%s", j->buf);
+        changed = true;
+      }
+    }
+  }
+  close(j->fd);
+  j->fd = -1;
+  j->pid = 0;
+  return changed;
+}
+
+// Read available output, finish jobs at EOF, kill overdue ones.
+static bool custom_jobs_service(void) {
+  bool changed = false;
+  uint64_t now = now_ms();
+  for (int i = 0; i < CUSTOM_JOBS_MAX; i++) {
+    CustomJob *j = &g_jobs[i];
+    if (!j->pid)
+      continue;
+    for (;;) {
+      char tmp[256];
+      ssize_t r = read(j->fd, tmp, sizeof(tmp));
+      if (r > 0) {
+        size_t room = sizeof(j->buf) - 1 - j->len;
+        size_t c = (size_t)r < room ? (size_t)r : room;
+        memcpy(j->buf + j->len, tmp, c);
+        j->len += c;
+        continue; // keep draining (excess output is dropped)
+      }
+      if (r == 0) {
+        if (custom_job_finish(j))
+          changed = true;
+      } else if (errno == EINTR) {
+        continue;
+      } else if (errno != EAGAIN) {
+        kill(-j->pid, SIGKILL);
+        close(j->fd);
+        j->fd = -1;
+        j->pid = 0;
+      }
+      break;
+    }
+    if (j->pid && now - j->start_ms >= CUSTOM_TIMEOUT_MS) {
+      kill(-j->pid, SIGKILL);
+      close(j->fd);
+      j->fd = -1;
+      j->pid = 0;
+    }
+  }
+  return changed;
+}
+
+// Add running jobs' pipes to the poll set; returns the new fd count.
+static int custom_jobs_pollfds(struct pollfd *fds, int n) {
+  for (int i = 0; i < CUSTOM_JOBS_MAX; i++)
+    if (g_jobs[i].pid)
+      fds[n++] = (struct pollfd){.fd = g_jobs[i].fd, .events = POLLIN};
+  return n;
 }
 
 // True if the config places a module id in [lo, hi] in any module list.
@@ -117,7 +253,7 @@ static void profile_custom_force_refresh(MangoConfigProfile *profile) {
 
 // Refresh due custom modules; returns true when any output changed.
 static bool update_custom_modules(void) {
-  bool changed = false;
+  bool changed = custom_jobs_service();
   uint64_t now = now_ms();
   for (size_t pi = 0; pi < g_config_set.count; pi++) {
     MangoConfigProfile *profile = &g_config_set.profiles[pi];
@@ -130,13 +266,13 @@ static bool update_custom_modules(void) {
           !cfg_has_modules(cfg, M_CUSTOM + i, M_CUSTOM + i))
         continue;
       bool sig_dirty = custom_signal_dirty[pi][i];
+      if (custom_job_find(pi, i))
+        continue; // still running: a pending signal stays queued
       custom_signal_dirty[pi][i] = 0;
       uint64_t due = (uint64_t)(cm->interval > 0 ? cm->interval : 0) * 1000u;
       if (sig_dirty || cm->last_run_ms == 0 ||
-          (due > 0 && now - cm->last_run_ms >= due)) {
-        if (run_custom_module(cm))
-          changed = true;
-      }
+          (due > 0 && now - cm->last_run_ms >= due))
+        custom_job_start(pi, i, cm);
     }
   }
   return changed;
@@ -289,13 +425,17 @@ static long g_trim_base_kb; // settled size after a pass, 0 = not measured yet
 static bool g_trimmed;      // the first pass has run
 
 static long rss_kb(void) {
-  FILE *f = fopen("/proc/self/statm", "r");
-  if (!f)
+  static int fd = -2;
+  if (fd == -2)
+    fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+  char b[96];
+  ssize_t r = fd >= 0 ? pread(fd, b, sizeof(b) - 1, 0) : -1;
+  if (r <= 0)
     return 0;
+  b[r] = '\0';
   long size = 0, rss = 0;
-  if (fscanf(f, "%ld %ld", &size, &rss) != 2)
+  if (sscanf(b, "%ld %ld", &size, &rss) != 2)
     rss = 0;
-  fclose(f);
   return rss * (sysconf(_SC_PAGESIZE) / 1024);
 }
 
@@ -392,13 +532,21 @@ static int poll_timeout_ms(const MangoConfig *pc, bool trim_pending) {
   if (g_used & USE_NET)
     cap_ms(&t, ms_until(last_net_sec + net_interval_sec(pc)));
   if (tray)
-    cap_ms(&t, ms_until(last_tray_refresh + 60));
+    cap_ms(&t, ms_until(last_tray_refresh + TRAY_REFRESH_S));
   if (ipc_fd < 0)
-    cap_ms(&t, 2000);
+    cap_ms(&t, g_ipc_retry_s * 1000);
+  for (int i = 0; i < CUSTOM_JOBS_MAX; i++)
+    if (g_jobs[i].pid) {
+      uint64_t end = g_jobs[i].start_ms + CUSTOM_TIMEOUT_MS, tn = now_ms();
+      cap_ms(&t, end > tn ? (int)(end - tn) : 0);
+    }
   if (trim_pending)
     cap_ms(&t, 1000);
-  if (tip.surface && tip.shown)
-    cap_ms(&t, 1000);
+  if (tip.surface && tip.shown && pointer_bar && pointer_bar == tip.bar &&
+      !popup.open) {
+    uint64_t tn = now_ms(), due = g_last_tip_ms + 1000;
+    cap_ms(&t, due > tn ? (int)(due - tn) + 1 : 1);
+  }
   uint64_t now = now_ms();
   for (size_t pi = 0; pi < g_config_set.count; pi++) {
     MangoConfigProfile *profile = &g_config_set.profiles[pi];

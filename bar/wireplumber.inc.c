@@ -675,7 +675,12 @@ static void wpa_init(void) {
   wpa_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   wpa_ctx = g_main_context_new();
   wpa_loop = g_main_loop_new(wpa_ctx, FALSE);
-  wpa_thread_started = pthread_create(&wpa_thread, NULL, wpa_thread_fn, NULL) == 0;
+  pthread_attr_t wpa_attr;
+  pthread_attr_init(&wpa_attr);
+  pthread_attr_setstacksize(&wpa_attr, 512 * 1024); // default is 8 MB virtual
+  wpa_thread_started =
+      pthread_create(&wpa_thread, &wpa_attr, wpa_thread_fn, NULL) == 0;
+  pthread_attr_destroy(&wpa_attr);
 }
 
 static void update_wireplumber() {

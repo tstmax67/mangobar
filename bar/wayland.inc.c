@@ -80,6 +80,10 @@ static void bar_destroy_surface(Bar *bar) {
   bar_free_buffers(bar);
   bar->dirty.n = 0;
   bar->commit_pending = false;
+  if (bar->frame_cb) {
+    wl_callback_destroy(bar->frame_cb);
+    bar->frame_cb = NULL;
+  }
   memset(&bar->anim, 0, sizeof(bar->anim));
   if (bar->layer_surface) {
     zwlr_layer_surface_v1_destroy(bar->layer_surface);

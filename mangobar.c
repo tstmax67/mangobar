@@ -7,9 +7,10 @@
 #include <net/if.h>
 #include <pango/pango.h>
 #include <pango/pangocairo.h>
+#include <pango/pangofc-font.h>
+#include <pango/pangofc-fontmap.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcft/fcft.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <getopt.h>
@@ -23,6 +24,9 @@
 #include <sys/inotify.h>
 #ifdef __GLIBC__
 #include <malloc.h>
+#include <spawn.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #endif
 #include <pthread.h>
 // libwireplumber's module.h has a stray ';' after G_DECLARE_FINAL_TYPE, which
@@ -115,6 +119,9 @@
 #include "bar/reload.inc.c" // hot reload
 
 int main(int argc, char **argv) {
+  // Let the kernel coalesce nearby timer wakeups (10 ms keeps animation fallback
+  // timers accurate enough).
+  prctl(PR_SET_TIMERSLACK, 10UL * 1000 * 1000, 0, 0, 0);
 #ifdef __GLIBC__
   // One arena (the PipeWire thread would otherwise get its own), and hand big
   // blocks straight back to the OS.
@@ -172,7 +179,6 @@ int main(int argc, char **argv) {
       fprintf(stderr, "mangobar: config error: %s\n", err);
       return 1;
     }
-    g_cfg_text = read_text_file(cfg_file);
     fprintf(stderr, "Loaded config: %s\n", cfg_file);
   } else {
     if (mango_config_set_parse(&g_config_set, default_config_jsonc, err,
@@ -225,15 +231,14 @@ int main(int argc, char **argv) {
   }
 
   // The font is shared across outputs; fall back to the first profile's font.
-  fcft_init(FCFT_LOG_COLORIZE_AUTO, 0, FCFT_LOG_CLASS_ERROR);
   font_spec_from_config(base->font, g_cfg_font, sizeof(g_cfg_font));
   snprintf(g_font_base, sizeof(g_font_base), "%s",
            style_font_string(&g_style_sheet, g_cfg_font));
-  font = fcft_from_name(1, (const char *[]){g_font_base}, NULL);
+  font = bar_font_load(g_font_base);
   if (!font) {
     // Fall back to the config font if the CSS size / weight fails
     snprintf(g_font_base, sizeof(g_font_base), "%s", g_cfg_font);
-    font = fcft_from_name(1, (const char *[]){g_font_base}, NULL);
+    font = bar_font_load(g_font_base);
   }
   if (!font) {
     fprintf(stderr, "Failed to load fonts\n");
@@ -296,8 +301,9 @@ int main(int argc, char **argv) {
     udev_monitor_unref(g_udev_mon);
   if (g_udev)
     udev_unref(g_udev);
-  fcft_destroy(font);
-  fcft_fini();
+  font_cache_reset();
+  bar_font_free(font);
+  bar_text_fini();
   wl_display_disconnect(display);
   mango_config_set_destroy(&g_config_set);
   free(g_runtimes);

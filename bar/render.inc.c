@@ -275,9 +275,27 @@ static void bar_free_buffers(Bar *bar) {
 static void bar_buffer_release(void *data, struct wl_buffer *wl_buffer) {
   (void)wl_buffer;
   BarBufTag *tag = data;
-  if (tag && tag->bar && tag->idx >= 0 && tag->idx < MANGOBAR_BUF_POOL)
+  if (tag && tag->bar && tag->idx >= 0 && tag->idx < MANGOBAR_BUF_POOL) {
     tag->bar->buf_busy[tag->idx] = false;
+    if (tag->bar->commit_pending)
+      tag->bar->redraw = true; // retry the deferred commit right away
+  }
 }
+
+// The compositor is ready for the next frame: lets animation draw once per
+// presented frame instead of on a fixed timer.
+static void bar_frame_done(void *data, struct wl_callback *cb, uint32_t t) {
+  (void)t;
+  Bar *bar = data;
+  wl_callback_destroy(cb);
+  if (bar->frame_cb == cb)
+    bar->frame_cb = NULL;
+  if (bar->anim.running)
+    bar->redraw = true;
+}
+static const struct wl_callback_listener bar_frame_listener = {
+    .done = bar_frame_done,
+};
 
 static const struct wl_buffer_listener bar_buffer_listener = {
     .release = bar_buffer_release,
@@ -429,6 +447,11 @@ static bool bar_commit(Bar *bar, const DirtyList *dmg) {
                              dmg->x1[i] - dmg->x0[i], dmg->y1[i] - dmg->y0[i]);
     IPC_LOG("[draw] %s damage %d,%d %dx%d\n", bar->name, dmg->x0[i],
             dmg->y0[i], dmg->x1[i] - dmg->x0[i], dmg->y1[i] - dmg->y0[i]);
+  }
+  if (bar->anim.running && !bar->frame_cb) {
+    bar->frame_cb = wl_surface_frame(bar->wl_surface);
+    if (bar->frame_cb)
+      wl_callback_add_listener(bar->frame_cb, &bar_frame_listener, bar);
   }
   wl_surface_commit(bar->wl_surface);
   bar->buf_busy[idx] = true;

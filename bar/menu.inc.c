@@ -249,6 +249,21 @@ static void menu_hover_tick(void) {
   submenu_open(n);
 }
 
+// Milliseconds until menu_hover_tick() has something to do, or -1 for never.
+// Floors at 20 ms so a tick that cannot act never turns into a busy loop.
+static int menu_hover_wait_ms(void) {
+  if (!popup.open || popup.icons || !popup_pointer || pointer_on_sub ||
+      popup.hover < 0 || touch_state.active)
+    return -1;
+  const MangobarMenuNode *n = menu_visible_node(popup.menu, popup.hover);
+  if (popup.sub_open && popup.sub_node != n)
+    return 20; // the open submenu belongs to another row: close it
+  if (!n || n->child_count == 0 || (popup.sub_open && popup.sub_node == n))
+    return -1;
+  uint64_t el = now_ms() - popup.hover_ms;
+  return el >= 300 ? 20 : (int)(300 - el) + 1;
+}
+
 static void menu_activate_row(int row) {
   const MangobarMenuNode *n = menu_visible_node(popup.menu, row);
   if (!n || menu_is_sep(n))
@@ -278,7 +293,7 @@ static char g_tip_wt[32];   // tooltip font-weight override ("" = none)
 static int g_tip_align;     // tooltip text-align: 0/2 center-box, 1 left, 3 right
 static int g_tip_wrap;      // tooltip max text width in px (0 = no wrapping)
 
-// Build a Pango font from the fcft font string
+// Build a Pango font from the config font string
 static PangoFontDescription *build_menu_font(void) {
   PangoFontDescription *fd = pango_font_description_new();
   char fam[256] = "Sans";

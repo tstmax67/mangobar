@@ -245,7 +245,7 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
       st->font_weight_set = true;
       st->font_weight_match = 0;
       if (s_font_weight_global) {
-        strncpy(ss->font_weight, val, sizeof(ss->font_weight) - 1);
+        snprintf(ss->font_weight, sizeof(ss->font_weight), "%s", val);
         ss->font_weight[sizeof(ss->font_weight) - 1] = '\0';
         ss->font_set = true;
       }
@@ -256,6 +256,31 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
 
 void style_sheet_init(StyleSheet *ss) {
   memset(ss, 0, sizeof(*ss));
+}
+
+void style_sheet_destroy(StyleSheet *ss) {
+  free(ss->rules);
+  free(ss->keyframes);
+  style_sheet_init(ss);
+}
+
+// Make room for one more element; false (and ss->oom set) on failure.
+static bool sheet_grow(StyleSheet *ss, void **items, int *cap, int count,
+                       int max, size_t size) {
+  if (count < *cap)
+    return true;
+  int n = *cap ? *cap * 2 : 8;
+  if (n > max)
+    n = max;
+  void *p = realloc(*items, (size_t)n * size);
+  if (!p) {
+    ss->oom = true;
+    style_warn_once("out of memory, style rules dropped");
+    return false;
+  }
+  *items = p;
+  *cap = n;
+  return true;
 }
 
 // Parse a selector string (with optional state) into module / state
@@ -315,7 +340,7 @@ static void parse_selector(const char *sel, char *module, size_t msz,
   while (*p && isspace((unsigned char)*p))
     p++;
   if (*p == '*') {
-    strncpy(module, "*", msz - 1);
+    snprintf(module, msz, "%s", "*");
     p++;
   } else if (*p == '#') {
     p++;
@@ -330,7 +355,7 @@ static void parse_selector(const char *sel, char *module, size_t msz,
     module[n] = '\0';
     p = q;
   } else if (strncmp(p, "menuitem", 8) == 0) {
-    strncpy(module, "menuitem", msz - 1);
+    snprintf(module, msz, "%s", "menuitem");
     p += 8;
     while (*p && isspace((unsigned char)*p))
       p++;
@@ -347,7 +372,7 @@ static void parse_selector(const char *sel, char *module, size_t msz,
     }
     return;
   } else if (strncmp(p, "menu", 4) == 0) {
-    strncpy(module, "menu", msz - 1);
+    snprintf(module, msz, "%s", "menu");
     return;
   }
   // Skip child prefixes like "button"
@@ -528,7 +553,10 @@ static void parse_keyframes(StyleSheet *ss, const char **pp) {
   if (*p == '}')
     p++;
   *pp = p;
-  if (kf.name[0] && kf.count && ss->keyframes_count < MANGOBAR_MAX_KEYFRAMES)
+  if (kf.name[0] && kf.count && ss->keyframes_count < MANGOBAR_MAX_KEYFRAMES &&
+      sheet_grow(ss, (void **)&ss->keyframes, &ss->keyframes_cap,
+                 ss->keyframes_count, MANGOBAR_MAX_KEYFRAMES,
+                 sizeof(*ss->keyframes)))
     ss->keyframes[ss->keyframes_count++] = kf;
 }
 
@@ -655,7 +683,9 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
     if (!cs)
       continue;
     char *tok = strtok(cs, ",");
-    while (tok && ss->rule_count < MANGOBAR_MAX_STYLE_RULES) {
+    while (tok && ss->rule_count < MANGOBAR_MAX_STYLE_RULES &&
+           sheet_grow(ss, (void **)&ss->rules, &ss->rule_cap, ss->rule_count,
+                      MANGOBAR_MAX_STYLE_RULES, sizeof(*ss->rules))) {
       StyleRule *r = &ss->rules[ss->rule_count++];
       memset(r, 0, sizeof(*r));
       if (!parse_chain_selector(tok, r->parent, sizeof(r->parent), r->module,

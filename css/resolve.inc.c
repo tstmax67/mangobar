@@ -683,7 +683,7 @@ int style_find_default_path(char *out, size_t outsz) {
   // 1. $MANGOBAR_CSS
   const char *env = getenv("MANGOBAR_CSS");
   if (env && *env && access(env, R_OK) == 0) {
-    strncpy(out, env, outsz - 1);
+    snprintf(out, outsz, "%s", env);
     out[outsz - 1] = '\0';
     return 0;
   }
@@ -693,7 +693,7 @@ int style_find_default_path(char *out, size_t outsz) {
   if (xdg && *xdg) {
     snprintf(path, sizeof(path), "%s/mangobar/style.css", xdg);
     if (access(path, R_OK) == 0) {
-      strncpy(out, path, outsz - 1);
+      snprintf(out, outsz, "%s", path);
       out[outsz - 1] = '\0';
       return 0;
     }
@@ -703,7 +703,7 @@ int style_find_default_path(char *out, size_t outsz) {
   if (home && *home) {
     snprintf(path, sizeof(path), "%s/.config/mangobar/style.css", home);
     if (access(path, R_OK) == 0) {
-      strncpy(out, path, outsz - 1);
+      snprintf(out, outsz, "%s", path);
       out[outsz - 1] = '\0';
       return 0;
     }

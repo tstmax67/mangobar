@@ -188,6 +188,7 @@ typedef struct Bar {
   } tray_frames[MANGOBAR_TRAY_MAX_ITEMS];
   int tray_frame_count;
   uint64_t anim_drawn_ms; // time of the last draw, paces animation frames
+  struct wl_callback *frame_cb; // outstanding frame callback (animation pacing)
   uint64_t poll_hash;     // hash of polled values at the last interval redraw
   struct wl_list link;
 } Bar;
@@ -198,8 +199,13 @@ static struct wl_shm *shm;
 static struct zwlr_layer_shell_v1 *layer_shell;
 static struct zxdg_output_manager_v1 *output_manager;
 static struct wl_list bar_list;
-static struct fcft_font *font;
-static struct fcft_font *g_draw_font; // scale-adjusted font for drawing
+// A bar text font: a Pango description and its line metrics in px
+typedef struct {
+  PangoFontDescription *desc;
+  int ascent, descent;
+} BarFont;
+static BarFont *font;
+static BarFont *g_draw_font; // scale-adjusted font for drawing
 static uint32_t g_draw_scale = 1;
 static char g_font_base[256]; // effective font string used for scaling
 static char g_cfg_font[256];  // config font as a fontconfig pattern
@@ -450,7 +456,6 @@ static uint64_t g_reload_at; // debounce deadline (ms); 0 = nothing pending
 #define RELOAD_CONFIG 1
 #define RELOAD_STYLE 2
 static int g_reload_pend; // RELOAD_* bits waiting for the debounce
-static char *g_cfg_text;  // config text last applied (style-only reloads)
 static volatile sig_atomic_t g_reload_sig; // SIGUSR1 received
 static void reload_read_events(void);
 static void reload_tick(void);

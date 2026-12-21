@@ -136,77 +136,72 @@ static char *read_text_file(const char *path) {
 }
 
 // do_cfg / do_css select what is re-read from disk. Whatever is not re-read
-// keeps its last applied state (the stored config text, the running sheet).
+// stays as it is (the running config set, the running sheet).
 static void reload_all(bool do_cfg, bool do_css) {
-  char *new_text = NULL;
   char err[512];
   MangoConfigSet ns;
   memset(&ns, 0, sizeof(ns));
   ns.default_index = -1;
 
-  // 1. Parse the new config.
-  int rc;
-  if (do_cfg && g_cfg_file[0]) {
-    new_text = read_text_file(g_cfg_file);
-    if (!new_text) {
+  // 1. Parse the new config. When it is not re-read, keep the running one
+  // instead of building a second copy.
+  bool new_cfg = do_cfg && g_cfg_file[0];
+  if (new_cfg) {
+    char *text = read_text_file(g_cfg_file);
+    if (!text) {
       fprintf(stderr, "mangobar: reload: cannot read %s (keeping previous)\n",
               g_cfg_file);
       return;
     }
-    rc = mango_config_set_parse(&ns, new_text, err, sizeof(err));
-  } else {
-    rc = mango_config_set_parse(
-        &ns, g_cfg_text ? g_cfg_text : default_config_jsonc, err, sizeof(err));
+    int rc = mango_config_set_parse(&ns, text, err, sizeof(err));
+    free(text);
+    if (rc != 0) {
+      fprintf(stderr, "mangobar: reload: config error: %s (keeping previous)\n",
+              err);
+      return;
+    }
+    if (ns.count == 0) {
+      fprintf(stderr,
+              "mangobar: reload: empty configuration (keeping previous)\n");
+      mango_config_set_destroy(&ns);
+      return;
+    }
   }
-  if (rc != 0) {
-    free(new_text);
-    fprintf(stderr, "mangobar: reload: config error: %s (keeping previous)\n",
-            err);
-    return;
-  }
-  if (ns.count == 0) {
-    fprintf(stderr, "mangobar: reload: empty configuration (keeping previous)\n");
-    free(new_text);
-    mango_config_set_destroy(&ns);
-    return;
-  }
+  const MangoConfigSet *set = new_cfg ? &ns : &g_config_set;
 
-  // 2. Parse the new style sheet.
-  MangoConfig *base = &ns.profiles[0].config;
-  StyleSheet *nss = malloc(sizeof(*nss));
-  ProfileRuntime *nrt = calloc(ns.count, sizeof(ProfileRuntime));
-  if (!nss || !nrt) {
+  // 2. Parse the new style sheet, likewise only when it is re-read.
+  MangoConfig *base = &set->profiles[0].config;
+  StyleSheet nss;
+  style_sheet_init(&nss);
+  const StyleSheet *sheet = do_css ? &nss : &g_style_sheet;
+  ProfileRuntime *nrt = calloc(set->count, sizeof(ProfileRuntime));
+  if (!nrt) {
     fprintf(stderr, "mangobar: reload: out of memory (keeping previous)\n");
-    free(new_text);
-    free(nss);
-    free(nrt);
-    mango_config_set_destroy(&ns);
-    return;
+    goto fail;
   }
-  style_sheet_init(nss);
-  char css_buf[512];
-  const char *css_file = NULL;
-  if (!do_css) {
-    *nss = g_style_sheet; // style reload disabled/not requested: keep it
-  } else if ((css_file = reload_css_file(base, css_buf, sizeof(css_buf)))) {
-    style_sheet_parse(nss, default_style_css); // base; the user file overrides
-    if (style_sheet_load_over(nss, css_file) != 0) {
+  if (do_css) {
+    char css_buf[512];
+    const char *css_file = reload_css_file(base, css_buf, sizeof(css_buf));
+    style_sheet_parse(&nss, default_style_css); // base; the user file overrides
+    if (css_file && style_sheet_load_over(&nss, css_file) != 0) {
       fprintf(stderr, "mangobar: reload: cannot load css %s (keeping previous)\n",
               css_file);
       goto fail;
     }
-  } else {
-    style_sheet_parse(nss, default_style_css);
+    if (nss.oom) {
+      fprintf(stderr, "mangobar: reload: out of memory (keeping previous)\n");
+      goto fail;
+    }
   }
 
   // 3. Load the new font.
   char fb[sizeof(g_font_base)], cfont[sizeof(g_cfg_font)];
   font_spec_from_config(base->font, cfont, sizeof(cfont));
-  snprintf(fb, sizeof(fb), "%s", style_font_string(nss, cfont));
-  struct fcft_font *nf = fcft_from_name(1, (const char *[]){fb}, NULL);
+  snprintf(fb, sizeof(fb), "%s", style_font_string(sheet, cfont));
+  BarFont *nf = bar_font_load(fb);
   if (!nf) {
     snprintf(fb, sizeof(fb), "%s", cfont);
-    nf = fcft_from_name(1, (const char *[]){fb}, NULL);
+    nf = bar_font_load(fb);
   }
   if (!nf) {
     fprintf(stderr, "mangobar: reload: failed to load font (keeping previous)\n");
@@ -220,11 +215,11 @@ static void reload_all(bool do_cfg, bool do_css) {
 
   MangoConfigSet old_set = g_config_set;
   ProfileRuntime *old_rt = g_runtimes;
-  struct fcft_font *old_font = font;
+  BarFont *old_font = font;
 
   // Keep the last output of unchanged custom modules so they do not blank
   // out until their command has run again.
-  for (size_t i = 0; i < ns.count && i < old_set.count; i++) {
+  for (size_t i = 0; new_cfg && i < ns.count && i < old_set.count; i++) {
     MangoConfig *nc = &ns.profiles[i].config;
     const MangoConfig *oc = &old_set.profiles[i].config;
     for (int j = 0; j < nc->custom_count; j++)
@@ -235,18 +230,17 @@ static void reload_all(bool do_cfg, bool do_css) {
                    oc->customs[k].output);
           break;
         }
-    profile_custom_force_refresh(&ns.profiles[i]);
   }
 
-  if (new_text) {
-    free(g_cfg_text);
-    g_cfg_text = new_text;
-    new_text = NULL;
-  }
-  g_config_set = ns;
+  if (new_cfg)
+    g_config_set = ns;
+  for (size_t i = 0; i < g_config_set.count; i++)
+    profile_custom_force_refresh(&g_config_set.profiles[i]);
   g_runtimes = nrt;
-  g_style_sheet = *nss;
-  free(nss);
+  if (do_css) {
+    style_sheet_destroy(&g_style_sheet);
+    g_style_sheet = nss; // takes over the arrays
+  }
   g_cfg_ptr = &g_config_set.profiles[0].config;
   g_draw_font = NULL;
   font_cache_reset();
@@ -254,7 +248,7 @@ static void reload_all(bool do_cfg, bool do_css) {
   snprintf(g_font_base, sizeof(g_font_base), "%s", fb);
   snprintf(g_cfg_font, sizeof(g_cfg_font), "%s", cfont);
   init_runtimes();
-  fcft_destroy(old_font);
+  bar_font_free(old_font);
 
   // Custom module signals are indexed by profile; rebuild the map. Handlers
   // of signals no longer used stay installed (default action would kill us).
@@ -303,7 +297,8 @@ static void reload_all(bool do_cfg, bool do_css) {
     }
   }
 
-  mango_config_set_destroy(&old_set);
+  if (new_cfg)
+    mango_config_set_destroy(&old_set);
   free(old_rt);
 
   // Re-sample polled modules against the new config and watch the new files.
@@ -314,8 +309,7 @@ static void reload_all(bool do_cfg, bool do_css) {
   return;
 
 fail:
-  free(new_text);
-  free(nss);
+  style_sheet_destroy(&nss);
   free(nrt);
   mango_config_set_destroy(&ns);
   // The CSS loader may have replaced the watched-file list; restore it.

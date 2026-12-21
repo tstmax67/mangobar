@@ -4,7 +4,7 @@ static void event_loop() {
   while (running) {
     sync_used_modules();
     int tray_fd = tray ? tray_get_fd(tray) : -1;
-    struct pollfd fds[10];
+    struct pollfd fds[10 + CUSTOM_JOBS_MAX];
     int bat_idx = -1;
     int nfds = 0, ipc_idx = -1, tray_idx = -1, wpa_idx = -1, udev_idx = -1;
     int signal_idx = -1, reload_idx = -1, mpd_idx = -1;
@@ -49,6 +49,7 @@ static void event_loop() {
       reload_idx = nfds;
       fds[nfds++] = (struct pollfd){.fd = g_reload_fd, .events = POLLIN};
     }
+    nfds = custom_jobs_pollfds(fds, nfds);
     // Short timeout while refreshing or the menu is open.
     int timeout =
         poll_timeout_ms(&g_config_set.profiles[0].config, trim_pending);
@@ -57,8 +58,18 @@ static void event_loop() {
       timeout = 100;
     else {
       uint64_t tn = now_ms();
-      if (popup.open || popup.pending_id[0])
-        timeout = 50;
+      // Exact deadlines instead of a 50 ms poll while a popup is open.
+      if (popup.pending_id[0]) {
+        uint64_t due = popup.pending_ms + 300;
+        int w = due > tn ? (int)(due - tn) + 1 : 0;
+        if (w < timeout)
+          timeout = w;
+      }
+      {
+        int w = menu_hover_wait_ms();
+        if (w >= 0 && w < timeout)
+          timeout = w;
+      }
       if (tooltip_pending()) {
         uint64_t due = tip.since + TOOLTIP_DELAY_MS;
         int w = due > tn ? (int)(due - tn) + 1 : 0;
@@ -74,12 +85,13 @@ static void event_loop() {
     {
       Bar *wb;
       wl_list_for_each(wb, &bar_list, link) if (wb->commit_pending) {
-        if (timeout > 15)
-          timeout = 15;
+        if (timeout > 100) // normally woken by the buffer release event
+          timeout = 100;
         break;
       }
       // ~60 fps while a transition or animation is running.
-      wl_list_for_each(wb, &bar_list, link) if (wb->anim.running) {
+      // (paced by frame callbacks when one is outstanding)
+      wl_list_for_each(wb, &bar_list, link) if (wb->anim.running && !wb->frame_cb) {
         // sleep only for what is left of this 16ms frame slot
         uint64_t el = now_ms() - wb->anim_drawn_ms;
         int w = el >= 16 ? 0 : (int)(16 - el);
@@ -206,12 +218,16 @@ static void event_loop() {
     time_t sec = wall_sec();
     // Auto-reconnect the watch connection if it drops
     static time_t last_reconnect;
-    if (ipc_fd < 0 && sec - last_reconnect >= 2) {
+    if (ipc_fd < 0 && sec - last_reconnect >= g_ipc_retry_s) {
       last_reconnect = sec;
       IPC_LOG("[ipc] reconnecting...\n");
       ipc_connect();
-      if (ipc_fd >= 0)
+      if (ipc_fd >= 0) {
         ipc_subscribe();
+        g_ipc_retry_s = 2;
+      } else if (g_ipc_retry_s < 30) {
+        g_ipc_retry_s *= 2; // back off while the compositor has no IPC
+      }
     }
     {
       const MangoConfig *poll_cfg = &g_config_set.profiles[0].config;
@@ -220,14 +236,14 @@ static void event_loop() {
       // refreshing on the global sys-interval.
       if ((g_used & (USE_BACKLIGHT | USE_VOLUME)) &&
           sec - last_slow_sec >= effective_interval(0)) {
-        last_slow_sec = sec;
+        last_slow_sec = tick_grid(sec, effective_interval(0));
         update_brightness();
         update_wireplumber();
         sys_changed = true;
       }
       if ((g_used & USE_BATTERY) &&
           sec - last_batt_sec >= effective_interval(0)) {
-        last_batt_sec = sec;
+        last_batt_sec = tick_grid(sec, effective_interval(0));
         update_battery();
         sys_changed = true;
       }
@@ -236,25 +252,27 @@ static void event_loop() {
                        ? sec - last_clock_sec >= effective_interval(0)
                        : sec / 60 != last_clock_sec / 60;
         if (due) {
-          last_clock_sec = sec;
+          last_clock_sec = clock_unit() == 1
+                               ? tick_grid(sec, effective_interval(0))
+                               : sec;
           update_clock();
           sys_changed = true;
         }
       }
       // Polled modules honor their own interval when configured.
       if (sec - last_cpu_sec >= effective_interval(poll_cfg->cpu_interval)) {
-        last_cpu_sec = sec;
+        last_cpu_sec = tick_grid(sec, effective_interval(poll_cfg->cpu_interval));
         update_cpu();
         sys_changed = true;
       }
       if (sec - last_mem_sec >= effective_interval(poll_cfg->mem_interval)) {
-        last_mem_sec = sec;
+        last_mem_sec = tick_grid(sec, effective_interval(poll_cfg->mem_interval));
         update_mem();
         sys_changed = true;
       }
       if ((g_used & USE_NET) &&
           sec - last_net_sec >= net_interval_sec(poll_cfg)) {
-        last_net_sec = sec;
+        last_net_sec = tick_grid(sec, net_interval_sec(poll_cfg));
         update_network();
         sys_changed = true;
       }
@@ -271,7 +289,7 @@ static void event_loop() {
       }
     }
     // Periodically refresh the tray to rediscover items
-    if (tray && sec - last_tray_refresh >= 60) {
+    if (tray && sec - last_tray_refresh >= TRAY_REFRESH_S) {
       last_tray_refresh = sec;
       tray_refresh(tray);
     }
@@ -280,11 +298,10 @@ static void event_loop() {
     tooltip_tick();
     {
       // Keep an open tooltip live (clock seconds, cpu, network speed...)
-      static uint64_t last_tip_ms;
       uint64_t tn = now_ms();
       if (tip.surface && tip.shown && pointer_bar && pointer_bar == tip.bar &&
-          !popup.open && tn - last_tip_ms >= 1000) {
-        last_tip_ms = tn;
+          !popup.open && tn - g_last_tip_ms >= 1000) {
+        g_last_tip_ms = tn;
         tooltip_motion(pointer_bar, pointer_x);
       }
     }
@@ -310,7 +327,7 @@ static void event_loop() {
     }
     Bar *b;
     wl_list_for_each(b, &bar_list, link) {
-      if (b->anim.running && now_ms() - b->anim_drawn_ms >= 16)
+      if (b->anim.running && !b->frame_cb && now_ms() - b->anim_drawn_ms >= 16)
         b->redraw = true;
       if (b->redraw && b->configured) {
         b->redraw = false;

@@ -35,8 +35,6 @@ Libraries:
 - `cjson`
 - `wayland`
 - `wayland-protocols`
-- `fcft`
-- `tllist`
 - `pixman`
 - `cairo`
 - `pango`
@@ -49,15 +47,15 @@ Arch:
 
 ```sh
 sudo pacman -S --needed meson ninja cjson wayland wayland-protocols \
-  fcft tllist pixman cairo pango wireplumber systemd-libs gdk-pixbuf2 libxkbcommon
+  pixman cairo pango wireplumber systemd-libs gdk-pixbuf2 libxkbcommon
 ```
 
 Debian/Ubuntu:
 
 ```sh
 sudo apt install meson ninja-build libcjson-dev libwayland-dev \
-  wayland-protocols libfcft-dev libpixman-1-dev libcairo2-dev \
-  libpango1.0-dev wireplumber-dev libtllist-dev libsystemd-dev libgdk-pixbuf-2.0-dev \
+  wayland-protocols libpixman-1-dev libcairo2-dev \
+  libpango1.0-dev wireplumber-dev libsystemd-dev libgdk-pixbuf-2.0-dev \
   libxkbcommon-dev pkg-config
 ```
 

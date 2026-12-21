@@ -93,7 +93,7 @@ struct MangobarTray {
   char **basedirs;
   int basedir_count;
   char *icon_theme; // GTK icon theme name
-  sd_bus_slot *name_slot; // NameOwnerChanged subscription for cleanup
+  bool prune_pending; // a watched service vanished: run tray_prune()
   bool dead;
 };
 
@@ -615,8 +615,13 @@ static void init_basedirs(MangobarTray *tray) {
   for (int i = 0; i < nc; i++) {
     struct stat st;
     if (stat(candidates[i], &st) == 0 && S_ISDIR(st.st_mode)) {
-      tray->basedirs = realloc(tray->basedirs,
-                               sizeof(char *) * (tray->basedir_count + 1));
+      char **nb = realloc(tray->basedirs,
+                          sizeof(char *) * (tray->basedir_count + 1));
+      if (!nb) {
+        free(candidates[i]);
+        continue;
+      }
+      tray->basedirs = nb;
       tray->basedirs[tray->basedir_count++] = candidates[i];
     } else {
       free(candidates[i]);
@@ -757,9 +762,12 @@ static int read_pixmap(sd_bus_message *msg, MangobarTrayItem *sni,
         pixmaps[0] = pm;
         continue;
       }
-      pixmaps = realloc(pixmaps, sizeof(*pixmaps));
-      if (!pixmaps)
+      TrayPixmap **np = realloc(pixmaps, sizeof(*pixmaps));
+      if (!np) {
+        free(pm);
         break;
+      }
+      pixmaps = np;
       pixmaps[n++] = pm;
     }
   }
@@ -876,10 +884,19 @@ static void sni_match_signal_async(MangobarTrayItem *sni, const char *signal,
                                       sni->path, sni->interface, signal,
                                       callback, NULL, sni);
   if (ret >= 0) {
-    sni->slots = realloc(sni->slots, sizeof(*sni->slots) * (sni->slot_count + 1));
+    sd_bus_slot **ns =
+        realloc(sni->slots, sizeof(*sni->slots) * (sni->slot_count + 1));
+    if (!ns) {
+      sd_bus_slot_unref(slot);
+      return;
+    }
+    sni->slots = ns;
     sni->slots[sni->slot_count++] = slot;
   }
 }
+
+static int handle_item_name_owner(sd_bus_message *msg, void *data,
+                                  sd_bus_error *error);
 
 static MangobarTrayItem *create_sni(char *id, MangobarTray *tray) {
   MangobarTrayItem *sni = calloc(1, sizeof(*sni));
@@ -914,6 +931,26 @@ static MangobarTrayItem *create_sni(char *id, MangobarTray *tray) {
   sni_match_signal_async(sni, "NewIcon", handle_new_icon);
   sni_match_signal_async(sni, "NewAttentionIcon", handle_new_attention_icon);
   sni_match_signal_async(sni, "NewStatus", handle_new_status);
+  if (sni->service && !strchr(sni->service, '\'')) {
+    char rule[320];
+    snprintf(rule, sizeof(rule),
+             "type='signal',sender='org.freedesktop.DBus',"
+             "path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',"
+             "member='NameOwnerChanged',arg0='%s'",
+             sni->service);
+    sd_bus_slot *ns = NULL;
+    if (sd_bus_add_match_async(tray->bus, &ns, rule, handle_item_name_owner,
+                               NULL, sni) >= 0) {
+      sd_bus_slot **arr =
+          realloc(sni->slots, sizeof(*sni->slots) * (sni->slot_count + 1));
+      if (arr) {
+        sni->slots = arr;
+        sni->slots[sni->slot_count++] = ns;
+      } else {
+        sd_bus_slot_unref(ns);
+      }
+    }
+  }
   return sni;
 }
 
@@ -923,8 +960,13 @@ static void add_sni(MangobarTray *tray, char *id) {
       return;
   MangobarTrayItem *sni = create_sni(id, tray);
   if (sni) {
-    tray->items = realloc(tray->items,
-                          sizeof(*tray->items) * (tray->item_count + 1));
+    MangobarTrayItem **ni =
+        realloc(tray->items, sizeof(*tray->items) * (tray->item_count + 1));
+    if (!ni) {
+      destroy_sni(sni);
+      return;
+    }
+    tray->items = ni;
     tray->items[tray->item_count++] = sni;
     set_tray_dirty(tray);
   }
@@ -944,28 +986,16 @@ static void remove_sni(MangobarTray *tray, const char *id) {
 }
 
 // Remove stale items whose service (unique or well-known) lost its owner
-static void remove_sni_by_service(MangobarTray *tray, const char *service) {
-  for (int i = 0; i < tray->item_count; i++) {
-    if (tray->items[i]->service &&
-        strcmp(tray->items[i]->service, service) == 0) {
-      destroy_sni(tray->items[i]);
-      memmove(&tray->items[i], &tray->items[i + 1],
-              sizeof(*tray->items) * (tray->item_count - i - 1));
-      tray->item_count--;
-      set_tray_dirty(tray);
-      i--;
-    }
-  }
-}
-
-static int handle_name_owner_changed(sd_bus_message *msg, void *data,
-                                     sd_bus_error *error) {
-  char *name = NULL, *old_owner = NULL, *new_owner = NULL;
-  int ret = sd_bus_message_read(msg, "sss", &name, &old_owner, &new_owner);
-  if (ret < 0)
-    return ret;
-  if (!*new_owner && name)
-    remove_sni_by_service((MangobarTray *)data, name);
+// A watched service lost its bus name: let tray_dispatch() prune once the
+// signal handler has returned (destroying the item here would free this slot).
+static int handle_item_name_owner(sd_bus_message *msg, void *data,
+                                  sd_bus_error *error) {
+  MangobarTrayItem *sni = data;
+  const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
+  if (sd_bus_message_read(msg, "sss", &name, &old_owner, &new_owner) < 0)
+    return 0;
+  if (!*new_owner)
+    sni->tray->prune_pending = true;
   return 0;
 }
 
@@ -1096,8 +1126,13 @@ static int watcher_register_sni(sd_bus_message *msg, void *data,
     id = strdup(service_or_path);
   }
   if (find_index(watcher->items, watcher->item_count, id) == -1) {
-    watcher->items =
+    char **ni =
         realloc(watcher->items, sizeof(char *) * (watcher->item_count + 1));
+    if (!ni) {
+      free(id);
+      return sd_bus_reply_method_return(msg, "");
+    }
+    watcher->items = ni;
     watcher->items[watcher->item_count++] = id;
     // When we are the watcher, our own signals don't loop back; add directly
     add_sni(watcher->tray, id);
@@ -1120,9 +1155,13 @@ static int watcher_register_host(sd_bus_message *msg, void *data,
   if (ret < 0)
     return ret;
   if (find_index(watcher->hosts, watcher->host_count, service) == -1) {
-    watcher->hosts =
+    char **nh =
         realloc(watcher->hosts, sizeof(char *) * (watcher->host_count + 1));
-    watcher->hosts[watcher->host_count++] = strdup(service);
+    char *dup = nh ? strdup(service) : NULL;
+    if (nh)
+      watcher->hosts = nh;
+    if (dup)
+      watcher->hosts[watcher->host_count++] = dup;
   }
   return sd_bus_reply_method_return(msg, "");
 }
@@ -1133,11 +1172,15 @@ static int watcher_get_registered_snis(sd_bus *bus, const char *obj_path,
                                        sd_bus_message *reply, void *data,
                                        sd_bus_error *error) {
   TrayWatcher *watcher = data;
-  watcher->items =
-      realloc(watcher->items, sizeof(char *) * (watcher->item_count + 1));
-  watcher->items[watcher->item_count] = NULL;
-  int ret = sd_bus_message_append_strv(reply, watcher->items);
-  free(watcher->items[watcher->item_count]);
+  // NULL-terminated copy for append_strv; the stored array is left untouched
+  char **tmp = malloc(sizeof(char *) * (watcher->item_count + 1));
+  if (!tmp)
+    return -ENOMEM;
+  if (watcher->item_count)
+    memcpy(tmp, watcher->items, sizeof(char *) * watcher->item_count);
+  tmp[watcher->item_count] = NULL;
+  int ret = sd_bus_message_append_strv(reply, tmp);
+  free(tmp);
   return ret;
 }
 
@@ -1229,10 +1272,8 @@ MangobarTray *tray_init(void (*set_dirty)(void)) {
   tray->watcher_kde = create_watcher(tray, "kde");
   init_host(tray, "freedesktop", &tray->host_xdg);
   init_host(tray, "kde", &tray->host_kde);
-  // Clean up stale tray items when services die
-  sd_bus_match_signal(bus, &tray->name_slot, "org.freedesktop.DBus",
-                      "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                      "NameOwnerChanged", handle_name_owner_changed, tray);
+  // Stale items are detected by per-item NameOwnerChanged matches (arg0 =
+  // service), so unrelated bus traffic never wakes us.
   sd_bus_process(bus, NULL);
   return tray;
 }
@@ -1240,8 +1281,6 @@ MangobarTray *tray_init(void (*set_dirty)(void)) {
 void tray_destroy(MangobarTray *tray) {
   if (!tray)
     return;
-  if (tray->name_slot)
-    sd_bus_slot_unref(tray->name_slot);
   if (tray->host_xdg) {
     if (tray->host_xdg->service)
       sd_bus_release_name(tray->bus, tray->host_xdg->service);
@@ -1319,6 +1358,10 @@ void tray_dispatch(MangobarTray *tray) {
     return;
   int ret;
   while ((ret = sd_bus_process(tray->bus, NULL)) > 0) {
+  }
+  if (tray->prune_pending) {
+    tray->prune_pending = false;
+    tray_prune(tray);
   }
   // Flush outgoing messages (e.g. menu Event clicks) promptly
   sd_bus_flush(tray->bus);

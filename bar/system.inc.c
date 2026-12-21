@@ -372,7 +372,7 @@ static void update_clock(void) {
   char ts[16];
   strftime(ts, sizeof(ts), "%H:%M", tm);
   Bar *b;
-  wl_list_for_each(b, &bar_list, link) strcpy(b->time_str, ts);
+  wl_list_for_each(b, &bar_list, link) snprintf(b->time_str, sizeof(b->time_str), "%s", ts);
 }
 
 // Full refresh of every polled system module (startup and forced refreshes).

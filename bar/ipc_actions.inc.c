@@ -13,7 +13,7 @@ static void update_bar_json(Bar *bar, cJSON *json) {
   if ((item = cJSON_GetObjectItem(json, "active")))
     bar->sel = cJSON_IsTrue(item);
   if ((item = cJSON_GetObjectItem(json, "layout_symbol")))
-    strncpy(bar->layout, item->valuestring, sizeof(bar->layout) - 1);
+    snprintf(bar->layout, sizeof(bar->layout), "%s", item->valuestring);
   if ((item = cJSON_GetObjectItem(json, "tag_num")) && cJSON_IsNumber(item)) {
     int n = item->valueint;
     if (n >= 1 && n <= MANGOBAR_MAX_TAGS)
@@ -107,7 +107,7 @@ static void process_ipc_msg(const char *msg) {
       Bar *b;
       wl_list_for_each(b, &bar_list, link) {
         if (km)
-          strncpy(b->keymode, km->valuestring, sizeof(b->keymode) - 1);
+          snprintf(b->keymode, sizeof(b->keymode), "%s", km->valuestring);
         if (kl)
           keyboard_layout_update(&b->kb_layout, kl->valuestring);
         b->redraw = true;
@@ -126,7 +126,7 @@ static void process_ipc_msg(const char *msg) {
       Bar *b;
       wl_list_for_each(b, &bar_list, link) {
         if (km)
-          strncpy(b->keymode, km->valuestring, sizeof(b->keymode) - 1);
+          snprintf(b->keymode, sizeof(b->keymode), "%s", km->valuestring);
         if (kl)
           keyboard_layout_update(&b->kb_layout, kl->valuestring);
         b->redraw = true;
@@ -160,7 +160,7 @@ static void ipc_connect() {
     return;
   }
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
-  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
   if (connect(ipc_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
     IPC_LOG("[ipc] connect: connect %s failed\n", path);
     close(ipc_fd);
@@ -198,7 +198,7 @@ static void ipc_send_command(const char *fmt, ...) {
     return;
   }
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
-  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
   if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
     IPC_LOG("[cmd] connect failed, cmd='%s'\n", buf);
     close(fd);

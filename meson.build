@@ -6,6 +6,10 @@ project('mangobar', 'c',
 cc = meson.get_compiler('c')
 add_project_arguments(cc.get_supported_arguments('-Wno-unused-parameter'),
                       language: 'c')
+add_project_arguments(cc.get_supported_arguments('-ffunction-sections',
+                      '-fdata-sections', '-fno-plt'), language: 'c')
+add_project_link_arguments(cc.get_supported_link_arguments('-Wl,--as-needed',
+                           '-Wl,-z,now', '-Wl,--gc-sections'), language: 'c')
 add_project_arguments('-DMANGOBAR_VERSION="' + meson.project_version() + '"',
                       language: 'c')
 
@@ -15,12 +19,12 @@ add_project_arguments('-D' + 'SDBUS_' + sdbus_dep.name().to_upper(), language: '
 deps = [
   dependency('threads'),
   dependency('wayland-client'),
-  dependency('fcft'),
   dependency('fontconfig'),
   dependency('pixman-1'),
   dependency('cairo'),
   dependency('pango'),
   dependency('pangocairo'),
+  dependency('pangoft2'),
   dependency('wireplumber-0.5'),
   sdbus_dep,
   dependency('libudev'),

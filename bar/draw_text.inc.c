@@ -141,41 +141,212 @@ static struct wl_buffer *create_transparent_buffer(uint32_t w, uint32_t h,
 }
 
 // ========== Text drawing ==========
-// Measure rendered text width and bounds (incl. glyph bearings) in px
-static uint32_t text_metrics_font(const struct fcft_font *f, const char *text,
-                                  int32_t *min_x, int32_t *max_x) {
-  int32_t mn = INT32_MAX, mx = INT32_MIN;
-  int32_t pen = 0;
-  uint32_t state = 0, codepoint = 0, last_cp = 0;
-  for (const char *p = text; *p; p++) {
-    if (utf8_decode(&state, &codepoint, (uint8_t)*p))
-      continue;
-    const struct fcft_glyph *g =
-        fcft_rasterize_char_utf32((struct fcft_font *)f, codepoint,
-                                  FCFT_SUBPIXEL_NONE);
-    if (!g)
-      continue;
-    long kern = 0;
-    if (last_cp)
-      fcft_kerning((struct fcft_font *)f, last_cp, codepoint, &kern, NULL);
-    pen += (int32_t)kern;
-    int32_t gx = pen + g->x;
-    if (gx < mn)
-      mn = gx;
-    int32_t gx2 = gx + g->width;
-    if (gx2 > mx)
-      mx = gx2;
-    pen += g->advance.x;
-    last_cp = codepoint;
-  }
-  if (min_x)
-    *min_x = mn == INT32_MAX ? 0 : mn;
-  if (max_x)
-    *max_x = mx == INT32_MIN ? 0 : mx;
-  return mn == INT32_MAX ? 0 : (uint32_t)(mx - mn);
+// The bar has its own Pango font map: the default one, used by the menu and
+// tooltip, is dropped when idle, which the always-visible bar must not be.
+static PangoFontMap *g_bar_fontmap;
+static PangoContext *g_bar_context;
+
+// Recently shaped strings: the same text is measured and drawn many times.
+#define LAYOUT_CACHE 64
+static struct {
+  const BarFont *f;
+  char *text;
+  PangoLayout *layout;
+  uint64_t used;
+} layout_cache[LAYOUT_CACHE];
+static uint64_t layout_clock;
+
+static void layout_entry_free(int i) {
+  if (layout_cache[i].layout)
+    g_object_unref(layout_cache[i].layout);
+  free(layout_cache[i].text);
+  memset(&layout_cache[i], 0, sizeof(layout_cache[i]));
 }
 
-static struct fcft_font *font_cache[8];
+static void bar_font_free(BarFont *f) {
+  if (!f)
+    return;
+  for (int i = 0; i < LAYOUT_CACHE; i++)
+    if (layout_cache[i].f == f)
+      layout_entry_free(i);
+  pango_font_description_free(f->desc);
+  free(f);
+}
+
+static void bar_text_fini(void) {
+  for (int i = 0; i < LAYOUT_CACHE; i++)
+    layout_entry_free(i);
+  g_clear_object(&g_bar_context);
+  g_clear_object(&g_bar_fontmap);
+}
+
+static bool bar_context_init(void) {
+  if (g_bar_context)
+    return true;
+  g_bar_fontmap = pango_cairo_font_map_new();
+  if (!g_bar_fontmap)
+    return false;
+  g_bar_context = pango_font_map_create_context(g_bar_fontmap);
+  cairo_font_options_t *opt = cairo_font_options_create();
+  cairo_font_options_set_antialias(opt, CAIRO_ANTIALIAS_GRAY);
+  pango_cairo_context_set_font_options(g_bar_context, opt);
+  cairo_font_options_destroy(opt);
+  return true;
+}
+
+// Load a fontconfig pattern string ("Family:size=12:weight=bold").
+static BarFont *bar_font_load(const char *name) {
+  if (!bar_context_init())
+    return NULL;
+  FcPattern *p = FcNameParse((const FcChar8 *)name);
+  if (!p)
+    return NULL;
+  // A font file registered just now is unknown to an existing font map
+  if (strstr(name, ":file="))
+    pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(g_bar_fontmap));
+
+  // Requested families, then the pixel size as fontconfig computes it
+  char fam[512] = "";
+  FcChar8 *s;
+  for (int i = 0; FcPatternGetString(p, FC_FAMILY, i, &s) == FcResultMatch;
+       i++) {
+    size_t n = strlen(fam);
+    snprintf(fam + n, sizeof(fam) - n, "%s%s", i ? "," : "", (const char *)s);
+  }
+  FcConfigSubstitute(NULL, p, FcMatchPattern);
+  FcDefaultSubstitute(p);
+  double px = 0;
+  if (FcPatternGetDouble(p, FC_PIXEL_SIZE, 0, &px) != FcResultMatch || px <= 0)
+    px = 16;
+  int weight = FC_WEIGHT_REGULAR, slant = FC_SLANT_ROMAN;
+  FcPatternGetInteger(p, FC_WEIGHT, 0, &weight);
+  FcPatternGetInteger(p, FC_SLANT, 0, &slant);
+  FcPatternDestroy(p);
+
+  BarFont *f = calloc(1, sizeof(*f));
+  if (!f)
+    return NULL;
+  f->desc = pango_font_description_new();
+  pango_font_description_set_family(f->desc, fam[0] ? fam : "sans-serif");
+  pango_font_description_set_weight(f->desc,
+                                    (PangoWeight)FcWeightToOpenType(weight));
+  pango_font_description_set_style(f->desc,
+                                   slant == FC_SLANT_ROMAN ? PANGO_STYLE_NORMAL
+                                   : slant == FC_SLANT_ITALIC
+                                       ? PANGO_STYLE_ITALIC
+                                       : PANGO_STYLE_OBLIQUE);
+  pango_font_description_set_absolute_size(f->desc, px * PANGO_SCALE);
+
+  PangoFont *pf =
+      pango_font_map_load_font(g_bar_fontmap, g_bar_context, f->desc);
+  if (!pf) {
+    bar_font_free(f);
+    return NULL;
+  }
+  PangoFontMetrics *m = pango_font_get_metrics(pf, NULL);
+  f->ascent = PANGO_PIXELS_CEIL(pango_font_metrics_get_ascent(m));
+  f->descent = PANGO_PIXELS_CEIL(pango_font_metrics_get_descent(m));
+  pango_font_metrics_unref(m);
+  g_object_unref(pf);
+  return f;
+}
+
+// First line of `text` shaped with `f` (owned by the cache).
+static PangoLayoutLine *shaped_line(const BarFont *f, const char *text) {
+  int slot = 0;
+  for (int i = 0; i < LAYOUT_CACHE; i++) {
+    if (layout_cache[i].f == f && !strcmp(layout_cache[i].text, text)) {
+      layout_cache[i].used = ++layout_clock;
+      return pango_layout_get_line_readonly(layout_cache[i].layout, 0);
+    }
+    if (layout_cache[i].used < layout_cache[slot].used)
+      slot = i;
+  }
+  char *copy = strdup(text);
+  if (!copy)
+    return NULL;
+  layout_entry_free(slot);
+  PangoLayout *l = pango_layout_new(g_bar_context);
+  pango_layout_set_font_description(l, f->desc);
+  pango_layout_set_text(l, text, -1);
+  layout_cache[slot].f = f;
+  layout_cache[slot].text = copy;
+  layout_cache[slot].layout = l;
+  layout_cache[slot].used = ++layout_clock;
+  return pango_layout_get_line_readonly(l, 0);
+}
+
+// Horizontal ink bounds in px of the glyphs starting left of `stop`. Blank
+// glyphs count as a point at their position, so outer spaces keep their room.
+static void line_bounds(PangoLayoutLine *line, int32_t stop, int32_t *min_x,
+                        int32_t *max_x) {
+  int32_t mn = INT32_MAX, mx = INT32_MIN;
+  int pen = 0;
+  for (GSList *l = line ? line->runs : NULL; l; l = l->next) {
+    PangoGlyphItem *run = l->data;
+    for (int i = 0; i < run->glyphs->num_glyphs; i++) {
+      const PangoGlyphInfo *g = &run->glyphs->glyphs[i];
+      PangoRectangle ink;
+      pango_font_get_glyph_extents(run->item->analysis.font, g->glyph, &ink,
+                                   NULL);
+      int x = pen + g->geometry.x_offset + ink.x;
+      pen += g->geometry.width;
+      int32_t a = PANGO_PIXELS_FLOOR(x), b = PANGO_PIXELS_CEIL(x + ink.width);
+      if (a >= stop)
+        continue;
+      if (a < mn)
+        mn = a;
+      if (b > mx)
+        mx = b;
+    }
+  }
+  *min_x = mn == INT32_MAX ? 0 : mn;
+  *max_x = mx == INT32_MIN ? 0 : mx;
+}
+
+// Measure rendered text width and bounds (incl. glyph bearings) in px
+static uint32_t text_metrics_font(const BarFont *f, const char *text,
+                                  int32_t *min_x, int32_t *max_x) {
+  int32_t mn, mx;
+  line_bounds(shaped_line(f, text), INT32_MAX, &mn, &mx);
+  if (min_x)
+    *min_x = mn;
+  if (max_x)
+    *max_x = mx;
+  return (uint32_t)(mx - mn);
+}
+
+static bool run_is_color(const PangoGlyphItem *run) {
+  PangoFont *font_ = run->item->analysis.font;
+  FcBool color = FcFalse;
+  if (font_ && PANGO_IS_FC_FONT(font_))
+    FcPatternGetBool(pango_fc_font_get_pattern(PANGO_FC_FONT(font_)), FC_COLOR,
+                     0, &color);
+  return color;
+}
+
+// Draw either the color runs (ARGB32) or the others (A8 coverage) of `line`
+// with the baseline origin at (x, y). Returns the number of runs drawn.
+static int render_runs(cairo_surface_t *s, PangoLayoutLine *line, bool color,
+                       double x, double y) {
+  cairo_t *cr = cairo_create(s);
+  cairo_set_source_rgba(cr, 1, 1, 1, 1);
+  int pen = 0, drawn = 0;
+  for (GSList *l = line->runs; l; l = l->next) {
+    PangoGlyphItem *run = l->data;
+    if (run_is_color(run) == color) {
+      cairo_move_to(cr, x + (double)pen / PANGO_SCALE, y);
+      pango_cairo_show_glyph_string(cr, run->item->analysis.font, run->glyphs);
+      drawn++;
+    }
+    pen += pango_glyph_string_get_width(run->glyphs);
+  }
+  cairo_destroy(cr);
+  cairo_surface_flush(s);
+  return drawn;
+}
+
+static BarFont *font_cache[8];
 static int font_cache_scale[8];
 
 // Drop every scale-adjusted font (hot reload swaps the base font). Fonts
@@ -184,7 +355,7 @@ static void wfont_cache_reset(void);
 static void font_cache_reset(void) {
   for (int i = 0; i < 8; i++) {
     if (font_cache[i] && font_cache[i] != font)
-      fcft_destroy(font_cache[i]);
+      bar_font_free(font_cache[i]);
     font_cache[i] = NULL;
     font_cache_scale[i] = 0;
   }
@@ -192,8 +363,8 @@ static void font_cache_reset(void) {
 }
 
 // Create or fetch a font sized for `scale` (HiDPI rendering).
-static struct fcft_font *font_for_scale(int scale) {
-  struct fcft_font **cache = font_cache;
+static BarFont *font_for_scale(int scale) {
+  BarFont **cache = font_cache;
   int *cached_scale = font_cache_scale;
   if (scale < 1)
     scale = 1;
@@ -218,7 +389,7 @@ static struct fcft_font *font_for_scale(int scale) {
   char buf[256];
   snprintf(buf, sizeof(buf), "%.*s%s%g%s", (int)(sp - g_font_base), g_font_base,
            key, logical > 0 ? logical * scale : 0, rest);
-  struct fcft_font *f = fcft_from_name(1, (const char *[]){buf}, NULL);
+  BarFont *f = bar_font_load(buf);
   cache[scale] = f ? f : font;
   cached_scale[scale] = scale;
   return cache[scale];
@@ -250,7 +421,7 @@ static void fc_escape(const char *in, char *out, size_t sz) {
   out[o] = '\0';
 }
 
-// Turn the config `font` into an fcft/fontconfig pattern. A family name is
+// Turn the config `font` into a fontconfig pattern. A family name is
 // used as is. A font file ("/path/f.ttf[:size=N]", "~/f.otf") is registered
 // with fontconfig and matched by its family and file.
 static void font_spec_from_config(const char *cfg, char *out, size_t sz) {
@@ -293,13 +464,13 @@ static struct {
   char weight[24];
   double size;
   int scale;
-  struct fcft_font *f;
+  BarFont *f;
 } wfont_cache[WFONT_MAX];
 
 static void wfont_cache_reset(void) {
   for (int i = 0; i < WFONT_MAX; i++) {
     if (wfont_cache[i].f && wfont_cache[i].f != font)
-      fcft_destroy(wfont_cache[i].f);
+      bar_font_free(wfont_cache[i].f);
     memset(&wfont_cache[i], 0, sizeof(wfont_cache[i]));
   }
 }
@@ -311,7 +482,7 @@ static bool weight_is_regular(const char *w) {
 
 // Font for a module weight / size (0 = bar size) at `scale`, or NULL when
 // the default bar font should be used.
-static struct fcft_font *font_for_weight(const char *weight, double size,
+static BarFont *font_for_weight(const char *weight, double size,
                                          int scale) {
   const char *gw = g_style_sheet.font_weight;
   bool wdef = !weight || !*weight || !strcasecmp(weight, gw) ||
@@ -342,7 +513,7 @@ static struct fcft_font *font_for_weight(const char *weight, double size,
   else
     style_font_with_weight(g_font_base, weight, name, sizeof(name));
   style_font_with_size(name, size, scale, sized, sizeof(sized));
-  struct fcft_font *f = fcft_from_name(1, (const char *[]){sized}, NULL);
+  BarFont *f = bar_font_load(sized);
   snprintf(wfont_cache[free_slot].weight, sizeof(wfont_cache[free_slot].weight),
            "%s", kw);
   wfont_cache[free_slot].size = size;
@@ -355,7 +526,7 @@ static struct fcft_font *font_for_weight(const char *weight, double size,
 static uint32_t text_metrics_w(const char *weight, double size,
                                const char *text, int32_t *min_x,
                                int32_t *max_x) {
-  struct fcft_font *f = font_for_weight(weight, size, 1);
+  BarFont *f = font_for_weight(weight, size, 1);
   return text_metrics_font(f ? f : font, text, min_x, max_x);
 }
 
@@ -387,117 +558,92 @@ static float color_luma(const pixman_color_t *c) {
 // transparent: assume the opposite polarity of fg). Rebuilt only on change.
 static const uint8_t *glyph_lut(const pixman_color_t *fg_color,
                                 const pixman_color_t *bg_color) {
-  static uint8_t lut[256];
-  static float last_fg = -1.f, last_bg = -1.f;
+  // Small pool keyed by lightness quantized to 1/32, so modules with different
+  // colours do not rebuild one table (256 powf calls) on every switch.
+  enum { LUTS = 4 };
+  static struct {
+    uint8_t lut[256];
+    int kf, kb;
+    bool ok;
+  } pool[LUTS];
+  static int next;
   float fl = color_luma(fg_color);
   float bl = (bg_color && bg_color->alpha) ? color_luma(bg_color)
                                            : (fl < 0.5f ? 1.f : 0.f);
-  if (fl == last_fg && bl == last_bg)
-    return lut;
-  last_fg = fl;
-  last_bg = bl;
-  float gamma = MANGOBAR_GLYPH_BIAS * expf(MANGOBAR_GLYPH_WEIGHT * (fl - bl));
+  int kf = (int)(fl * 32.f + 0.5f), kb = (int)(bl * 32.f + 0.5f);
+  for (int i = 0; i < LUTS; i++)
+    if (pool[i].ok && pool[i].kf == kf && pool[i].kb == kb)
+      return pool[i].lut;
+  int e = next;
+  next = (next + 1) % LUTS;
+  pool[e].ok = true;
+  pool[e].kf = kf;
+  pool[e].kb = kb;
+  float gamma = MANGOBAR_GLYPH_BIAS *
+                expf(MANGOBAR_GLYPH_WEIGHT * ((kf - kb) / 32.f));
   for (int i = 0; i < 256; i++)
-    lut[i] = (uint8_t)(powf(i / 255.f, gamma) * 255.f + 0.5f);
-  return lut;
+    pool[e].lut[i] = (uint8_t)(powf(i / 255.f, gamma) * 255.f + 0.5f);
+  return pool[e].lut;
 }
 
-// Coverage of `g` remapped through `lut`, in a reusable scratch image.
-// Returns NULL (caller uses g->pix as is) for non-a8 / empty glyphs.
-static pixman_image_t *glyph_remap(const struct fcft_glyph *g,
-                                   const uint8_t *lut) {
-  static uint8_t *scratch;
-  static size_t scratch_sz;
-  if (g->width <= 0 || g->height <= 0 ||
-      pixman_image_get_format(g->pix) != PIXMAN_a8)
-    return NULL;
-  int w = g->width, h = g->height;
-  int dst_stride = (w + 3) & ~3; // pixman wants 4-byte aligned rows
-  size_t need = (size_t)dst_stride * h;
-  if (need > scratch_sz) {
-    uint8_t *n = realloc(scratch, need);
-    if (!n)
-      return NULL;
-    scratch = n;
-    scratch_sz = need;
-  }
-  const uint8_t *src = (const uint8_t *)pixman_image_get_data(g->pix);
-  int src_stride = pixman_image_get_stride(g->pix);
-  for (int y = 0; y < h; y++)
-    for (int x = 0; x < w; x++)
-      scratch[(size_t)y * dst_stride + x] = lut[src[(size_t)y * src_stride + x]];
-  return pixman_image_create_bits(PIXMAN_a8, w, h, (uint32_t *)scratch,
-                                  dst_stride);
-}
-
-static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
-                          pixman_image_t *fg, pixman_image_t *fg_mask,
-                          pixman_image_t *bg, pixman_color_t *fg_color,
-                          pixman_color_t *bg_color, uint32_t max_x,
-                          uint32_t buf_h, const char *weight, double fsize) {
-  if (!text || !*text || x >= max_x)
-    return x;
+static void draw_text(const char *text, uint32_t x, uint32_t y,
+                      pixman_image_t *fg, pixman_image_t *fg_mask,
+                      pixman_color_t *fg_color, pixman_color_t *bg_color,
+                      uint32_t max_x, uint32_t buf_h, const char *weight,
+                      double fsize) {
+  if (!text || !*text || x >= max_x || !fg || !fg_color)
+    return;
   uint32_t scale = g_draw_scale > 0 ? g_draw_scale : 1;
-  struct fcft_font *df = g_draw_font ? g_draw_font : font;
-  struct fcft_font *wf = font_for_weight(weight, fsize, (int)scale);
-  uint32_t dx = x * scale;
-  uint32_t dy = y * scale;
+  BarFont *df = g_draw_font ? g_draw_font : font;
+  BarFont *wf = font_for_weight(weight, fsize, (int)scale);
+  int32_t dx = (int32_t)(x * scale);
+  int32_t dy = (int32_t)(y * scale);
   if (wf) {
     // y is the baseline for the bar font: re-centre it for this font
-    struct fcft_font *ref = df;
+    BarFont *ref = df;
     df = wf;
-    dy = (uint32_t)((int32_t)dy + ((df->ascent - df->descent) -
-                                   (ref->ascent - ref->descent)) / 2);
+    dy += ((df->ascent - df->descent) - (ref->ascent - ref->descent)) / 2;
   }
-  const uint8_t *lut = fg_color ? glyph_lut(fg_color, bg_color) : NULL;
-  uint32_t dmax = max_x * scale;
-  uint32_t dbuf = buf_h * scale;
-  // x is the glyph-box left; pen starts minus the first glyph's left bearing
-  int32_t mn = 0;
-  text_metrics_font(df, text, &mn, NULL);
-  int32_t pen = (int32_t)dx - mn;
-  uint32_t state = 0, codepoint = 0, last_cp = 0;
-  for (const char *p = text; *p; p++) {
-    if (utf8_decode(&state, &codepoint, (uint8_t)*p))
-      continue;
-    const struct fcft_glyph *g =
-        fcft_rasterize_char_utf32(df, codepoint, FCFT_SUBPIXEL_NONE);
-    if (!g)
-      continue;
-    long kern = 0;
-    if (last_cp)
-      fcft_kerning(df, last_cp, codepoint, &kern, NULL);
-    pen += (int32_t)kern;
-    int32_t gx = pen + g->x;
-    int32_t gx2 = gx + g->width;
-    if (gx >= (int32_t)dmax)
-      break;
-    last_cp = codepoint;
+  PangoLayoutLine *line = shaped_line(df, text);
+  if (!line)
+    return;
+  // x is the glyph-box left; the origin is shifted by the first left bearing
+  int32_t mn, mx;
+  line_bounds(line, INT32_MAX, &mn, &mx);
+  line_bounds(line, mn + (int32_t)(max_x * scale) - dx, &mn, &mx);
+  PangoRectangle ink;
+  pango_layout_line_get_pixel_extents(line, &ink, NULL);
+  int w = mx - mn, h = ink.height + 2, top = ink.y - 1;
+  if (w <= 0 || ink.height <= 0)
+    return;
 
-    if (fg && fg_color) {
-      if (pixman_image_get_format(g->pix) == PIXMAN_a8r8g8b8) {
-        pixman_image_composite32(PIXMAN_OP_OVER, g->pix, NULL, fg, 0, 0, 0, 0,
-                                 gx, (int32_t)dy - g->y, g->width, g->height);
-      } else {
-        pixman_image_fill_boxes(
-            PIXMAN_OP_OVER, fg, fg_color, 1,
-            &(pixman_box32_t){.x1 = gx, .x2 = gx2, .y1 = 0, .y2 = (int32_t)dbuf});
+  const uint8_t *lut = glyph_lut(fg_color, bg_color);
+  pixman_image_fill_boxes(
+      PIXMAN_OP_OVER, fg, fg_color, 1,
+      &(pixman_box32_t){
+          .x1 = dx, .x2 = dx + w, .y1 = 0, .y2 = (int32_t)(buf_h * scale)});
+  for (int color = 0; color < 2; color++) {
+    cairo_surface_t *s = cairo_image_surface_create(
+        color ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_A8, w, h);
+    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS &&
+        render_runs(s, line, color, -mn, -top)) {
+      uint8_t *data = cairo_image_surface_get_data(s);
+      int stride = cairo_image_surface_get_stride(s);
+      if (!color)
+        for (int j = 0; j < h; j++)
+          for (int i = 0; i < w; i++)
+            data[j * stride + i] = lut[data[j * stride + i]];
+      pixman_image_t *img = pixman_image_create_bits(
+          color ? PIXMAN_a8r8g8b8 : PIXMAN_a8, w, h, (uint32_t *)data, stride);
+      if (img) {
+        if (color)
+          pixman_image_composite32(PIXMAN_OP_OVER, img, NULL, fg, 0, 0, 0, 0,
+                                   dx, dy + top, w, h);
+        pixman_image_composite32(PIXMAN_OP_OVER, img, NULL, fg_mask, 0, 0, 0,
+                                 0, dx, dy + top, w, h);
+        pixman_image_unref(img);
       }
-      pixman_image_t *mask = pixman_image_create_solid_fill(
-          &(pixman_color_t){0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF});
-      pixman_image_t *cov = glyph_remap(g, lut); // NULL -> raw coverage
-      pixman_image_composite32(PIXMAN_OP_OVER, cov ? cov : g->pix, mask,
-                               fg_mask, 0, 0, 0, 0, gx, (int32_t)dy - g->y,
-                               g->width, g->height);
-      if (cov)
-        pixman_image_unref(cov);
-      pixman_image_unref(mask);
     }
-    if (bg && bg_color)
-      pixman_image_fill_boxes(
-          PIXMAN_OP_OVER, bg, bg_color, 1,
-          &(pixman_box32_t){.x1 = gx, .x2 = gx2, .y1 = 0, .y2 = (int32_t)dbuf});
-    pen += g->advance.x;
+    cairo_surface_destroy(s);
   }
-  return (uint32_t)(pen - mn);
 }
