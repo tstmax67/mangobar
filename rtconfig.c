@@ -1217,6 +1217,9 @@ static int parse_object_into(cJSON *root, MangoConfig *cfg) {
 
   parse_modules(root);
   parse_module_configs(root);
+  // Top-level on-click* / on-scroll*: clicks and scrolls on empty bar space
+  // (dispatched as the "bar" pseudo-module).
+  set_module_actions(root, "bar");
   parse_target = saved;
   return 0;
 }

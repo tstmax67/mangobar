@@ -6,6 +6,12 @@
     // eg. "/usr/share/fonts/x.ttf", "~/.fonts/x.otf[:size=12]"
     "font": "Maple Mono NF CN:style=Bold:size=24",
     "buffer-scale": 1,
+    // Actions for the empty space of the bar (not covered by any module)
+    // "on-click": "",
+    // "on-click-middle": "",
+    // "on-click-right": "",
+    // "on-scroll-up": "mmsg dispatch viewtoleft_have_client",
+    // "on-scroll-down": "mmsg dispatch viewtoright_have_client",
     // "hot-reload-config": false,
     // "hot-reload-style": false,
     // "scroll-interval": 100,

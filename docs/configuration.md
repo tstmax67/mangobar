@@ -30,6 +30,25 @@ profile syntax and examples.
 | `modules-center` | array | — | Modules forced to the true screen center |
 | `modules-right` | array | — | Modules anchored to the right edge |
 
+### Empty-space actions
+
+`on-click`, `on-click-middle`, `on-click-right`, `on-scroll-up` and
+`on-scroll-down` set at the top level apply to the empty space of the bar, the
+area not covered by any module. They use the same command syntax as
+[Module actions](#module-actions). The top-level `scroll-interval` and
+`smooth-scrolling-threshold` apply to these scrolls. A tap on a touchscreen
+counts as a left click.
+
+```jsonc
+{
+    "on-click-right": "wlogout",
+    "on-scroll-up": "mmsg dispatch viewtoleft_have_client",
+    "on-scroll-down": "mmsg dispatch viewtoright_have_client"
+}
+```
+
+In a multi-monitor profile array, set them in each profile that needs them.
+
 ### Module placement
 
 Any module can be placed in `modules-left`, `modules-center` or
