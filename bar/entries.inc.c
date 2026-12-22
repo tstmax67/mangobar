@@ -64,7 +64,13 @@ static int append_tag_entries(const Bar *bar, ModuleEntry *ents, int max) {
       match_refresh(&g_rt->st_tags_hover_scratch);
       st = &g_rt->st_tags_hover_scratch;
     }
-    ents[n++] = (ModuleEntry){.text = g_cfg.tag_names[i], .st = st,
+    // Label: state name, urgent falls back to occupied, then tag-names
+    const char *label = g_cfg.tag_state_names[si][i];
+    if (!*label && si == 2)
+      label = g_cfg.tag_state_names[1][i];
+    if (!*label)
+      label = g_cfg.tag_names[i];
+    ents[n++] = (ModuleEntry){.text = label, .st = st,
                               .module = "tags", .tag = i};
   }
   int wsgap = g_box >= 0 ? g_rt->ws_gap[g_box] : g_rt->st_workspaces.gap;

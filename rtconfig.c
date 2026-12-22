@@ -677,6 +677,22 @@ static void parse_module_configs(cJSON *root) {
         idx++;
       }
     }
+    // State-based labels (string, applies to every tag), inside "tag-names-state"
+    cJSON *tsn = cJSON_GetObjectItemCaseSensitive(m, "tag-names-state");
+    {
+      static const char *keys[4] = {"active", "occupied", "urgent", "empty"};
+      for (int s = 0; s < 4; s++) {
+        cJSON *v = cJSON_IsObject(tsn)
+                       ? cJSON_GetObjectItemCaseSensitive(tsn, keys[s])
+                       : NULL;
+        if (!cJSON_IsString(v))
+          continue;
+        for (int k = 0; k < MANGOBAR_MAX_TAGS; k++)
+          snprintf(parse_target->tag_state_names[s][k],
+                   sizeof(parse_target->tag_state_names[s][k]), "%s",
+                   v->valuestring);
+      }
+    }
     set_action("tags", map_workspace_action(
                            cJSON_GetObjectItemCaseSensitive(m, "on-click")
                                ? cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "on-click"))

@@ -147,6 +147,8 @@ typedef struct {
   double smooth_scroll_threshold; // axis units per synthetic scroll step
   char font[256]; // bar font: fontconfig name or font file path (config only)
   char tag_names[MANGOBAR_MAX_TAGS][16];
+  // Per-state labels: [0]=active [1]=occupied [2]=urgent [3]=empty; "" = unset
+  char tag_state_names[4][MANGOBAR_MAX_TAGS][16];
   uint32_t pinned_tags; // bitmask of tags always shown
   char overview_label[64];
   bool only_occupied;

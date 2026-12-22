@@ -29,6 +29,7 @@ Shows the mangowm tag buttons (workspaces). Place `workspaces` in a
 | `hide-empty` | bool | `true` | Hide tags without clients |
 | `pinned` | int array | — | Tag numbers kept visible even when empty |
 | `tag-names` | string array | `1..N` | Custom labels; index 0 = tag 1 |
+| `tag-names-state` | object | — | Per-state labels: `active`, `occupied`, `urgent`, `empty`. Missing states fall back to `tag-names`; `urgent` falls back to `occupied` first |
 | `overview-label` | string | `OVERVIEW` | Text shown in overview mode |
 | `on-click` | string | — | `activate` switches to the tag over IPC |
 | `on-click-right` | string | — | `toggle` toggles the tag over IPC |
