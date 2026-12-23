@@ -263,9 +263,7 @@ static EntryGeom layout_module(Bar *bar, const char *module, int tag,
 
 static void paint_module(Bar *bar, const char *module, int tag,
                          const char *text, ModuleStyle *st, const EntryGeom *g,
-                         uint32_t y, pixman_image_t *fg,
-                         pixman_image_t *fg_mask, pixman_image_t *bg,
-                         uint32_t buf_h) {
+                         uint32_t y, pixman_image_t *raster, uint32_t buf_h) {
   if (!text || (!*text && !st->keep_empty))
     return;
   int32_t mn = 0, mx = 0;
@@ -318,9 +316,11 @@ static void paint_module(Bar *bar, const char *module, int tag,
     } else {
       uint32_t s = g_draw_scale > 0 ? g_draw_scale : 1;
       pixman_image_fill_boxes(
-          PIXMAN_OP_OVER, bg, &st->bg, 1,
-          &(pixman_box32_t){.x1 = x1 * s, .x2 = x2 * s, .y1 = g_rt->bar_top * s,
-                            .y2 = (g_rt->bar_top + buf_h) * s});
+          PIXMAN_OP_OVER, raster, &st->bg, 1,
+          &(pixman_box32_t){.x1 = (int)(x1 * s) - g_ras_x,
+                            .x2 = (int)(x2 * s) - g_ras_x,
+                            .y1 = (int)(g_rt->bar_top * s) - g_ras_y,
+                            .y2 = (int)((g_rt->bar_top + buf_h) * s) - g_ras_y});
     }
     uint32_t il = (uint32_t)module_inset_l(st);
     uint32_t ir = (uint32_t)module_inset_r(st);
@@ -333,9 +333,73 @@ static void paint_module(Bar *bar, const char *module, int tag,
         text_x = x1 + il +
                  (align == 2 ? (inner - tw) / 2 : (inner - tw));
     }
-    draw_text(text, text_x, y, fg, fg_mask, &st->fg, &st->bg, max_x, buf_h,
+    if (bar_bg_cr) // the background must be in memory before blending on it
+      cairo_surface_flush(cairo_get_target(bar_bg_cr));
+    draw_text(text, text_x, y, raster, &st->fg, &st->bg, max_x,
               st->font_weight, st->font_size);
   }
+}
+
+// Layout shown by a bar (g_cfg_ptr must be that bar's config).
+static int bar_layout(const Bar *bar) {
+  int f = bar->layout_sel - 1;
+  return f >= 0 && f <= g_cfg.layout_count ? f : 0;
+}
+
+// Snapshot what is on screen so draw_bar can roll it out.
+static void layout_rotate_start(Bar *bar, int dir) {
+  pixman_image_t *src = bar->cache;
+  if (g_cfg.rotate_ms <= 0 || !src)
+    return;
+  int w = pixman_image_get_width(src), h = pixman_image_get_height(src);
+  pixman_image_t *copy =
+      pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, NULL, 0);
+  if (!copy)
+    return;
+  pixman_image_composite32(PIXMAN_OP_SRC, src, NULL, copy, 0, 0, 0, 0, 0, 0, w,
+                           h);
+  if (bar->rot_from)
+    pixman_image_unref(bar->rot_from);
+  bar->rot_from = copy;
+  memcpy(bar->rot_x0, bar->side_x0, sizeof(bar->rot_x0));
+  memcpy(bar->rot_x1, bar->side_x1, sizeof(bar->rot_x1));
+  bar->rot_start = 0;
+  bar->rot_dir = dir;
+}
+
+// arg: "next", "prev", "default" or a layout name. Unknown names do nothing.
+static void layout_switch(Bar *bar, const char *arg) {
+  // Ignore switches until the running rotation has finished.
+  if (!bar->profile || !*arg || bar->rot_from)
+    return;
+  g_cfg_ptr = &bar->profile->config;
+  int n = g_cfg.layout_count + 1, cur = bar_layout(bar), to = -1;
+  if (strcmp(arg, "next") == 0)
+    to = (cur + 1) % n;
+  else if (strcmp(arg, "prev") == 0)
+    to = (cur + n - 1) % n;
+  else if (strcmp(arg, "default") == 0 ||
+           strcmp(arg, g_cfg.default_layout_name) == 0)
+    to = 0;
+  else
+    for (int i = 0; i < g_cfg.layout_count && to < 0; i++)
+      if (strcmp(arg, g_cfg.layouts[i].name) == 0)
+        to = i + 1;
+  if (to < 0 || to == cur)
+    return;
+  bool back = strcmp(arg, "prev") == 0 || (strcmp(arg, "next") && to < cur);
+  layout_rotate_start(bar, back ? -1 : 1);
+  bar->rot_static = 0;
+  for (int k = 0; k < 3; k++) {
+    int an, bn;
+    const int *a = mango_layout_order(&g_cfg, cur, k, &an);
+    const int *b = mango_layout_order(&g_cfg, to, k, &bn);
+    if (an == bn && memcmp(a, b, sizeof(*a) * (size_t)an) == 0)
+      bar->rot_static |= 1u << k;
+  }
+  bar->layout_sel = to + 1;
+  bar->layout_due_ms = 0; // restart the auto-rotate period
+  bar->redraw = true;
 }
 
 static int alt_index(const char *module) {
@@ -467,7 +531,7 @@ static void draw_tray_icon(pixman_image_t *dst, pixman_image_t *icon,
     }
   }
   pixman_image_composite32(PIXMAN_OP_OVER, scaled, NULL, dst, 0, 0, 0, 0,
-                           dx * scale, dy * scale, ds, ds);
+                           dx * scale - g_ras_x, dy * scale - g_ras_y, ds, ds);
   pixman_image_unref(scaled);
 }
 
@@ -512,25 +576,58 @@ static const char *module_ellipsis(const char *module) {
   return g_cfg.ellipsis;
 }
 
+// Truncate text (with the ellipsis) so that its width plus `extra` fits in
+// `avail`, keeping at least one character. Every probe shapes a string, so
+// start from the cut point the full line suggests (a few probes, not dozens).
+static void fit_text_width(const char *text, char *out, size_t outsz,
+                           uint32_t avail, uint32_t extra, const char *weight,
+                           double fsize, const char *ellipsis) {
+  char tmp[256];
+  int32_t mn, mx;
+  truncate_utf8_string(tmp, text, sizeof(tmp), 256, ellipsis);
+  if (text_metrics_w(weight, fsize, tmp, &mn, &mx) + extra > avail) {
+    int chars = 0;
+    for (const char *p = text; *p && p - text < 255; p++)
+      chars += ((unsigned char)*p & 0xC0) != 0x80;
+    int ew = ellipsis && *ellipsis
+                 ? (int)text_metrics_w(weight, fsize, ellipsis, &mn, &mx)
+                 : 0;
+    int at = text_index_at(weight, fsize, tmp,
+                           (int)avail - (int)extra - (ellipsis ? ew : 0));
+    int guess = 0;
+    for (int i = 0; i < at && text[i]; i++)
+      guess += ((unsigned char)text[i] & 0xC0) != 0x80;
+    // lo fits (or is the one-character floor), hi does not. Gallop from the
+    // guess to bracket the answer, then bisect.
+    int lo = 1, hi = chars, step = 1;
+    int k = guess < 2 ? 2 : guess;
+    bool up = false, down = false;
+    while (hi - lo > 1) {
+      if (k <= lo || k >= hi || (up && down))
+        k = lo + (hi - lo) / 2;
+      truncate_utf8_string(tmp, text, sizeof(tmp), k, ellipsis);
+      if (text_metrics_w(weight, fsize, tmp, &mn, &mx) + extra <= avail) {
+        lo = k;
+        up = true;
+        k += step;
+      } else {
+        hi = k;
+        down = true;
+        k -= step;
+      }
+      step *= 2;
+    }
+    truncate_utf8_string(tmp, text, sizeof(tmp), lo, ellipsis);
+  }
+  snprintf(out, outsz, "%s", tmp);
+}
+
 // Truncate text so its rendered width (with the ellipsis) is at most max_px.
 static void truncate_text_to_width(char *dest, const char *src,
                                    size_t dest_size, uint32_t max_px,
                                    const char *weight, double fsize,
                                    const char *ellipsis) {
-  char tmp[256];
-  int maxc = 256;
-  while (maxc > 0) {
-    truncate_utf8_string(tmp, src, sizeof(tmp), maxc, ellipsis);
-    int32_t mn, mx;
-    uint32_t tw = text_metrics_w(weight, fsize, tmp, &mn, &mx);
-    if (tw <= max_px || maxc <= 1) {
-      snprintf(dest, dest_size, "%s", tmp);
-      return;
-    }
-    // Step down by 8, but never skip the one-character fallback.
-    maxc = maxc > 8 ? maxc - 8 : 1;
-  }
-  dest[0] = '\0';
+  fit_text_width(src, dest, dest_size, max_px, 0, weight, fsize, ellipsis);
 }
 
 // localtime() re-stats /etc/localtime on every call; cache it per second.

@@ -8,6 +8,7 @@
 #define MANGOBAR_MAX_TAGS 31
 #define MANGOBAR_MAX_ACTIONS 128
 #define MANGOBAR_MAX_MODULES 64
+#define MANGOBAR_MAX_LAYOUTS 8 // extra layouts besides the default one
 #define MANGOBAR_MAX_CUSTOM 64
 #define MANGOBAR_MAX_BATTERIES 16
 #define MANGOBAR_MAX_TRAY_RULES 32
@@ -246,7 +247,33 @@ typedef struct {
   char css_path[512];
   bool hot_reload_config;
   bool hot_reload_style;
+  // Layouts: alternate left/center/right sets. Layout 0 is the default one (the
+  // lists above: first "layouts" entry, or the top-level modules-*); layout N > 0
+  // is layouts[N - 1].
+  struct MangoLayout {
+    char name[32];
+    int order[3][MANGOBAR_MAX_MODULES]; // left, center, right
+    int count[3];
+  } layouts[MANGOBAR_MAX_LAYOUTS];
+  int layout_count; // extra layouts only
+  char default_layout_name[32];
+  // "layout-rotate"
+  int rotate_ms;          // 0 = switch instantly
+  double rotate_curve[4]; // cubic-bezier x1 y1 x2 y2
+  int rotate_interval_ms; // auto-rotate period, 0 = off
+  bool rotate_hover_pause;
 } MangoConfig;
+
+// Module list of one box (0 left, 1 center, 2 right) of a layout.
+static inline const int *mango_layout_order(const MangoConfig *c, int layout,
+                                            int box, int *count) {
+  if (layout > 0 && layout <= c->layout_count) {
+    *count = c->layouts[layout - 1].count[box];
+    return c->layouts[layout - 1].order[box];
+  }
+  *count = box == 0 ? c->left_count : box == 1 ? c->center_count : c->right_count;
+  return box == 0 ? c->left_order : box == 1 ? c->center_order : c->right_order;
+}
 
 typedef struct {
   MangoConfig config;

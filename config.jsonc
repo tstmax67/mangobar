@@ -18,26 +18,39 @@
     // "smooth-scrolling-threshold": 5.0,
     // "sys-interval": 2,  // default refresh interval (seconds) for polled modules
 
-    "modules-left": [
-        "workspaces",
-        "layout",
-        "window"
-    ],
-    "modules-center": [],
-    "modules-right": [
-        "hideclients",
-        "tray",
-        "network",
-        // "keymode",
-        // "keyboardlayout",
-        "cpu",
-        "memory",
-        "wireplumber",
-        "backlight",
-        "battery",
-        "clock#date",
-        "clock#time",
-        "custom/power"
+    // Layouts: sets of modules-left / -center / -right. The first one is the
+    // default; add more to switch between them.
+    // "layout-rotate": { "duration": 120, "easing": "ease-in-out",
+    //                  "interval": 10, "pause-on-hover": true },
+    // "on-scroll-up": "@layout:prev",   // scroll on empty bar space
+    // "on-scroll-down": "@layout:next",
+    "layouts": [
+        {
+            "name": "main",
+            "modules-left": [
+                "workspaces",
+                "layout",
+                "window"
+            ],
+            "modules-center": [],
+            "modules-right": [
+                "hideclients",
+                "tray",
+                "network",
+                // "keymode",
+                // "keyboardlayout",
+                "cpu",
+                "memory",
+                "wireplumber",
+                "backlight",
+                "battery",
+                "clock#date",
+                "clock#time",
+                "custom/power"
+            ]
+        }
+        // , { "name": "system", "modules-left": ["clock#time"],
+        //     "modules-right": ["cpu", "memory"] }
     ],
 
     "workspaces": {

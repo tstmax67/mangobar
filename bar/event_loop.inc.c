@@ -1,3 +1,35 @@
+// Rotate bars whose period elapsed. Returns ms until the next one, or -1.
+static int layout_auto_tick(void) {
+  int next = -1;
+  uint64_t now = now_ms();
+  Bar *b;
+  wl_list_for_each(b, &bar_list, link) {
+    if (!b->configured || !b->profile)
+      continue;
+    const MangoConfig *c = &b->profile->config;
+    int period = c->rotate_interval_ms;
+    if (period <= 0 || c->layout_count <= 0) {
+      b->layout_due_ms = 0;
+      continue;
+    }
+    // Never swap content under an open menu; hovering pauses by default.
+    bool paused = popup.open || (c->rotate_hover_pause && pointer_bar == b);
+    int wait = period;
+    if (paused || !b->layout_due_ms) {
+      b->layout_due_ms = now + period;
+    } else if (now >= b->layout_due_ms) {
+      layout_switch(b, "next");
+      b->layout_due_ms = now + period;
+      wait = 0; // draw right away
+    } else {
+      wait = (int)(b->layout_due_ms - now);
+    }
+    if (next < 0 || wait < next)
+      next = wait;
+  }
+  return next;
+}
+
 static void event_loop() {
   int wl_fd = wl_display_get_fd(display);
   bool trim_pending = false;
@@ -54,6 +86,9 @@ static void event_loop() {
     int timeout =
         poll_timeout_ms(&g_config_set.profiles[0].config, trim_pending);
     cap_ms(&timeout, mpd_timeout_ms());
+    int layout_ms = layout_auto_tick();
+    if (layout_ms >= 0) // -1: no auto-rotation; poll() would block on it
+      cap_ms(&timeout, layout_ms);
     if (sys_refresh)
       timeout = 100;
     else {
@@ -146,6 +181,11 @@ static void event_loop() {
       uint64_t v;
       while (read(signal_fd, &v, sizeof(v)) > 0)
         ;
+    }
+    if (g_layout_sig) {
+      g_layout_sig = 0;
+      Bar *fb;
+      wl_list_for_each(fb, &bar_list, link) layout_switch(fb, "next");
     }
     if (g_reload_sig) {
       g_reload_sig = 0;

@@ -307,6 +307,41 @@ static void adjust_wireplumber_scroll(Bar *bar, int direction);
 static void toggle_wireplumber_mute(void);
 static void switch_wireplumber_output(void);
 
+static void run_action(Bar *bar, const char *module, const char *cmd) {
+  // "@layout:<target>[; <command>]": run the command, then switch
+  if (strncmp(cmd, "@layout:", 8) == 0) {
+    char target[32];
+    const char *arg = cmd + 8, *semi = strchr(arg, ';');
+    int len = semi ? (int)(semi - arg) : (int)strlen(arg);
+    while (len > 0 && arg[len - 1] == ' ')
+      len--;
+    snprintf(target, sizeof(target), "%.*s", len, arg);
+    if (semi) {
+      const char *then = semi + 1 + strspn(semi + 1, " ");
+      if (*then)
+        run_action(bar, module, then);
+    }
+    layout_switch(bar, target);
+    return;
+  }
+  if (strcmp(cmd, "@mute") == 0) {
+    toggle_wireplumber_mute();
+    return;
+  }
+  if (strcmp(cmd, "@switch") == 0) {
+    switch_wireplumber_output();
+    return;
+  }
+  if (strncmp(cmd, "@ipc:", 5) == 0) {
+    ipc_send_command("%s\n", cmd + 5);
+    return;
+  }
+  run_command(cmd);
+  // Refresh immediately after brightness/volume changes
+  if (strcmp(module, "brightness") == 0 || strcmp(module, "wireplumber") == 0)
+    sys_refresh = true;
+}
+
 static void handle_module_action(Bar *bar, const char *module, int tag,
                                  uint32_t button) {
   if (bar->profile)
@@ -380,22 +415,7 @@ static void handle_module_action(Bar *bar, const char *module, int tag,
       return;
     }
   }
-  if (strcmp(cmd, "@mute") == 0) {
-    toggle_wireplumber_mute();
-    return;
-  }
-  if (strcmp(cmd, "@switch") == 0) {
-    switch_wireplumber_output();
-    return;
-  }
-  if (strncmp(cmd, "@ipc:", 5) == 0) {
-    ipc_send_command("%s\n", cmd + 5);
-    return;
-  }
-  run_command(cmd);
-  // Refresh immediately after brightness/volume changes
-  if (strcmp(module, "brightness") == 0 || strcmp(module, "wireplumber") == 0)
-    sys_refresh = true;
+  run_action(bar, module, cmd);
 }
 
 static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly);

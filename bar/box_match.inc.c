@@ -1,27 +1,3 @@
-// Truncate text to available width (with the ellipsis), for the window module.
-// `extra` is the module's horizontal padding + margins: the text plus that
-// amount must fit inside `avail` so the whole module box stays within bounds.
-static void fit_text_width(const char *text, char *out, size_t outsz,
-                           uint32_t avail, uint32_t extra, const char *weight,
-                           double fsize, const char *ellipsis) {
-  char tmp[256];
-  int maxc = 256;
-  while (maxc > 0) {
-    truncate_utf8_string(tmp, text, sizeof(tmp), maxc, ellipsis);
-    int32_t mn, mx;
-    uint32_t tw = text_metrics_w(weight, fsize, tmp, &mn, &mx);
-    if (tw + extra <= avail || maxc <= 1) {
-      snprintf(out, outsz, "%s", tmp);
-      return;
-    }
-    // Step down by 8, but never skip the one-character fallback: otherwise
-    // the loop would exit at maxc == 0 and return an empty string, making
-    // the window module disappear entirely when space is tight.
-    maxc = maxc > 8 ? maxc - 8 : 1;
-  }
-  out[0] = '\0';
-}
-
 // (Re)size the tag group, then the container around the final module widths.
 static void box_fit(ModuleEntry *ents, int n) {
   for (int i = 0; i < n; i++)
@@ -398,8 +374,7 @@ static EntryGeom layout_tray_entry(Bar *bar, const ModuleEntry *e, uint32_t x,
 }
 
 static void paint_tray_entry(Bar *bar, const ModuleEntry *e, const EntryGeom *g,
-                             uint32_t y, pixman_image_t *fg,
-                             pixman_image_t *fg_mask, pixman_image_t *bg,
+                             uint32_t y, pixman_image_t *raster,
                              uint32_t buf_h) {
   int count = 0;
   MangobarTrayItem **items = tray_items(TRAY_IN_BAR, &count);
@@ -469,7 +444,7 @@ static void paint_tray_entry(Bar *bar, const ModuleEntry *e, const EntryGeom *g,
     }
     int dx = cx + is.margin_l + is.pad_l;
     int dy = g_rt->bar_top + ((int)buf_h - tsize) / 2;
-    draw_tray_icon(bg, tray_item_icon(items[i]), tsize, dx, dy);
+    draw_tray_icon(raster, tray_item_icon(items[i]), tsize, dx, dy);
     cx += cw + g_cfg.tray_gap;
   }
 }

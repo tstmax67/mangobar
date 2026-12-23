@@ -226,12 +226,14 @@ static int custom_jobs_pollfds(struct pollfd *fds, int n) {
 
 // True if the config places a module id in [lo, hi] in any module list.
 static bool cfg_has_modules(const MangoConfig *cfg, int lo, int hi) {
-  const int *order[] = {cfg->left_order, cfg->center_order, cfg->right_order};
-  const int count[] = {cfg->left_count, cfg->center_count, cfg->right_count};
-  for (int g = 0; g < 3; g++)
-    for (int i = 0; i < count[g]; i++)
-      if (order[g][i] >= lo && order[g][i] <= hi)
-        return true;
+  for (int f = 0; f <= cfg->layout_count; f++)
+    for (int g = 0; g < 3; g++) {
+      int count;
+      const int *order = mango_layout_order(cfg, f, g, &count);
+      for (int i = 0; i < count; i++)
+        if (order[i] >= lo && order[i] <= hi)
+          return true;
+    }
   return false;
 }
 
@@ -467,14 +469,6 @@ static void trim_tick(uint64_t now) {
 // housekeeping is still pending (so the loop wakes for it).
 static bool idle_trim(uint64_t now) {
   bool pending = false;
-  for (int i = 0; i < SCRATCH_SLOTS; i++) {
-    if (!g_scratch[i].w)
-      continue;
-    if (now - g_scratch[i].last_use >= SCRATCH_IDLE_MS)
-      scratch_free(&g_scratch[i]);
-    else
-      pending = true;
-  }
   Bar *b;
   wl_list_for_each(b, &bar_list, link) {
     for (int i = 1; i < MANGOBAR_BUF_POOL; i++) { // spare buffers

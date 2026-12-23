@@ -65,6 +65,57 @@ group (the window module absorbs the squeeze).
 }
 ```
 
+## Layouts
+
+A layout is a set of modules-left/center/right section. List them in `layouts`
+(up to 9); the first one is the default. Module settings are shared by all
+layouts. A module listed in different containers is styled by the first layout that
+lists it.
+
+A config without `layouts` can keep using top-level `modules-*` lists as its only
+layout. When `layouts` is present, top-level `modules-*` lists are ignored.
+
+`"layout/<name>"` in a `modules-*` list inserts, at that position, the modules of
+the same list from the layout called `<name>` (`modules-left` copies its
+`modules-left`, and so on). Add `:left`, `:center` or `:right` to copy a specific
+list instead, e.g. `"layout/extra:left"`. References may nest; unknown names and cycles are
+skipped.
+
+```jsonc
+"layouts": [
+    { "name": "main", "modules-right": ["cpu", "layout/extra", "clock#time"] },
+    { "name": "stats", "modules-right": ["memory", "battery"] }
+]
+```
+
+Here `main` shows `cpu`, `memory`, `battery`, `clock#time`.
+
+Switch with the action `@layout:next`, `@layout:prev`, `@layout:default` or
+`@layout:<name>` in any `on-click*` / `on-scroll*` key, or send `SIGUSR2` for
+the next layout on all bars (`pkill -USR2 -x mangobar`).
+
+To run something and then switch, write the layout first and the command after a
+`;`, e.g. `"on-click": "@layout:system; notify-send hi"`. The bar starts the
+command and switches without waiting for it to finish.
+
+Switching rolls the bar vertically: `next` rolls up and `prev` rolls down. A
+side (left, center or right) with the same modules in the same order in both
+layouts does not move. Tune it with `layout-rotate`:
+
+| Key | Default | Values |
+|-----|---------|--------|
+| `duration` | `120` | ms, up to 5000; `0` is instant |
+| `easing` | `"ease-in-out"` | `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out` |
+| `interval` | `0` | seconds between automatic switches; `0` is off |
+| `pause-on-hover` | `true` | hold the layout while the pointer is on the bar |
+
+```jsonc
+"layouts": [
+    { "name": "main", "modules-left": ["workspaces"], "modules-right": ["clock#time"] },
+    { "name": "system", "modules-right": ["cpu", "memory"] }
+]
+```
+
 ## Common Module Options
 
 Every module accepts the following options:

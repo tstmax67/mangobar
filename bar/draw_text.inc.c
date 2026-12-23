@@ -152,7 +152,11 @@ static struct {
   const BarFont *f;
   char *text;
   PangoLayout *layout;
+  PangoLayoutLine *line; // first line, owned by `layout`
   uint64_t used;
+  uint32_t hash;           // of `text`, to skip most string compares
+  int32_t min_x, max_x;    // whole-line bounds, see line_bounds()
+  int ink_y, ink_h;        // pixel ink extents of the line
 } layout_cache[LAYOUT_CACHE];
 static uint64_t layout_clock;
 
@@ -251,31 +255,6 @@ static BarFont *bar_font_load(const char *name) {
   return f;
 }
 
-// First line of `text` shaped with `f` (owned by the cache).
-static PangoLayoutLine *shaped_line(const BarFont *f, const char *text) {
-  int slot = 0;
-  for (int i = 0; i < LAYOUT_CACHE; i++) {
-    if (layout_cache[i].f == f && !strcmp(layout_cache[i].text, text)) {
-      layout_cache[i].used = ++layout_clock;
-      return pango_layout_get_line_readonly(layout_cache[i].layout, 0);
-    }
-    if (layout_cache[i].used < layout_cache[slot].used)
-      slot = i;
-  }
-  char *copy = strdup(text);
-  if (!copy)
-    return NULL;
-  layout_entry_free(slot);
-  PangoLayout *l = pango_layout_new(g_bar_context);
-  pango_layout_set_font_description(l, f->desc);
-  pango_layout_set_text(l, text, -1);
-  layout_cache[slot].f = f;
-  layout_cache[slot].text = copy;
-  layout_cache[slot].layout = l;
-  layout_cache[slot].used = ++layout_clock;
-  return pango_layout_get_line_readonly(l, 0);
-}
-
 // Horizontal ink bounds in px of the glyphs starting left of `stop`. Blank
 // glyphs count as a point at their position, so outer spaces keep their room.
 static void line_bounds(PangoLayoutLine *line, int32_t stop, int32_t *min_x,
@@ -304,11 +283,50 @@ static void line_bounds(PangoLayoutLine *line, int32_t stop, int32_t *min_x,
   *max_x = mx == INT32_MIN ? 0 : mx;
 }
 
+// `text` shaped with `f`, with its metrics. Owned by the cache and valid until
+// the next call.
+typedef __typeof__(layout_cache[0]) ShapedText;
+static const ShapedText *shaped_text(const BarFont *f, const char *text) {
+  uint32_t hash = 2166136261u;
+  for (const char *p = text; *p; p++)
+    hash = (hash ^ (unsigned char)*p) * 16777619u;
+  int slot = 0;
+  for (int i = 0; i < LAYOUT_CACHE; i++) {
+    if (layout_cache[i].f == f && layout_cache[i].hash == hash &&
+        !strcmp(layout_cache[i].text, text)) {
+      layout_cache[i].used = ++layout_clock;
+      return &layout_cache[i];
+    }
+    if (layout_cache[i].used < layout_cache[slot].used)
+      slot = i;
+  }
+  char *copy = strdup(text);
+  if (!copy)
+    return NULL;
+  layout_entry_free(slot);
+  ShapedText *e = &layout_cache[slot];
+  e->layout = pango_layout_new(g_bar_context);
+  pango_layout_set_font_description(e->layout, f->desc);
+  pango_layout_set_text(e->layout, text, -1);
+  e->line = pango_layout_get_line_readonly(e->layout, 0);
+  e->f = f;
+  e->text = copy;
+  e->hash = hash;
+  e->used = ++layout_clock;
+  line_bounds(e->line, INT32_MAX, &e->min_x, &e->max_x);
+  PangoRectangle ink = {0};
+  if (e->line)
+    pango_layout_line_get_pixel_extents(e->line, &ink, NULL);
+  e->ink_y = ink.y;
+  e->ink_h = ink.height;
+  return e;
+}
+
 // Measure rendered text width and bounds (incl. glyph bearings) in px
 static uint32_t text_metrics_font(const BarFont *f, const char *text,
                                   int32_t *min_x, int32_t *max_x) {
-  int32_t mn, mx;
-  line_bounds(shaped_line(f, text), INT32_MAX, &mn, &mx);
+  const ShapedText *t = shaped_text(f, text);
+  int32_t mn = t ? t->min_x : 0, mx = t ? t->max_x : 0;
   if (min_x)
     *min_x = mn;
   if (max_x)
@@ -323,6 +341,13 @@ static bool run_is_color(const PangoGlyphItem *run) {
     FcPatternGetBool(pango_fc_font_get_pattern(PANGO_FC_FONT(font_)), FC_COLOR,
                      0, &color);
   return color;
+}
+
+static bool line_has_runs(PangoLayoutLine *line, bool color) {
+  for (GSList *l = line ? line->runs : NULL; l; l = l->next)
+    if (run_is_color(l->data) == color)
+      return true;
+  return false;
 }
 
 // Draw either the color runs (ARGB32) or the others (A8 coverage) of `line`
@@ -530,6 +555,18 @@ static uint32_t text_metrics_w(const char *weight, double size,
   return text_metrics_font(f ? f : font, text, min_x, max_x);
 }
 
+// Byte index in `text` of the character at `px` from its start: a cheap guess
+// for where to cut it, taken from the already shaped line.
+static int text_index_at(const char *weight, double size, const char *text,
+                         int px) {
+  BarFont *f = font_for_weight(weight, size, 1);
+  const ShapedText *t = shaped_text(f ? f : font, text);
+  int index = 0, trailing = 0;
+  if (t && t->line && px > 0)
+    pango_layout_line_x_to_index(t->line, px * PANGO_SCALE, &index, &trailing);
+  return index;
+}
+
 // ---------- Perceptual glyph weight ----------
 // The old approach re-composited every glyph shifted by 1px right/down. That
 // was blind to colour, font and size: it smeared stems asymmetrically (noise),
@@ -586,12 +623,47 @@ static const uint8_t *glyph_lut(const pixman_color_t *fg_color,
   return pool[e].lut;
 }
 
+// Device-pixel origin of the module raster being painted.
+static int32_t g_ras_x, g_ras_y;
+
+static inline uint32_t mul8(uint32_t a, uint32_t b) { // a * b / 255, rounded
+  uint32_t t = a * b + 0x80;
+  return (t + (t >> 8)) >> 8;
+}
+static inline uint32_t sat8(uint32_t v) { return v > 255 ? 255 : v; }
+// mul8() on the two bytes held in bits 0-7 and 16-23, with one multiply
+static inline uint32_t mul8x2(uint32_t pair, uint32_t b) {
+  uint32_t t = pair * b + 0x00800080;
+  return ((t + ((t >> 8) & 0x00ff00ff)) >> 8) & 0x00ff00ff;
+}
+static inline uint32_t add8x2(uint32_t x, uint32_t y) { // saturating
+  uint32_t t = x + y;
+  t |= 0x01000100 - ((t >> 8) & 0x00ff00ff);
+  return t & 0x00ff00ff;
+}
+
+// An image surface holding the color or the gray runs of `line`, or NULL.
+static cairo_surface_t *glyph_surface(PangoLayoutLine *line, bool color, int w,
+                                      int h, int x, int y) {
+  if (!line_has_runs(line, color))
+    return NULL;
+  cairo_surface_t *s = cairo_image_surface_create(
+      color ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_A8, w, h);
+  if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS ||
+      !render_runs(s, line, color, x, y)) {
+    cairo_surface_destroy(s);
+    return NULL;
+  }
+  return s;
+}
+
+// Draw `text` onto the premultiplied ARGB image `dst`, whose top left corner is
+// at (g_ras_x, g_ras_y). One pass over the glyph box: no layer images.
 static void draw_text(const char *text, uint32_t x, uint32_t y,
-                      pixman_image_t *fg, pixman_image_t *fg_mask,
-                      pixman_color_t *fg_color, pixman_color_t *bg_color,
-                      uint32_t max_x, uint32_t buf_h, const char *weight,
-                      double fsize) {
-  if (!text || !*text || x >= max_x || !fg || !fg_color)
+                      pixman_image_t *dst, const pixman_color_t *fg_color,
+                      const pixman_color_t *bg_color, uint32_t max_x,
+                      const char *weight, double fsize) {
+  if (!text || !*text || x >= max_x || !dst || !fg_color)
     return;
   uint32_t scale = g_draw_scale > 0 ? g_draw_scale : 1;
   BarFont *df = g_draw_font ? g_draw_font : font;
@@ -604,46 +676,70 @@ static void draw_text(const char *text, uint32_t x, uint32_t y,
     df = wf;
     dy += ((df->ascent - df->descent) - (ref->ascent - ref->descent)) / 2;
   }
-  PangoLayoutLine *line = shaped_line(df, text);
-  if (!line)
+  const ShapedText *t = shaped_text(df, text);
+  if (!t || !t->line)
     return;
   // x is the glyph-box left; the origin is shifted by the first left bearing
-  int32_t mn, mx;
-  line_bounds(line, INT32_MAX, &mn, &mx);
-  line_bounds(line, mn + (int32_t)(max_x * scale) - dx, &mn, &mx);
-  PangoRectangle ink;
-  pango_layout_line_get_pixel_extents(line, &ink, NULL);
-  int w = mx - mn, h = ink.height + 2, top = ink.y - 1;
-  if (w <= 0 || ink.height <= 0)
+  int32_t mn = t->min_x, mx = t->max_x;
+  // Only text that is actually clipped needs a second walk over the glyphs
+  int32_t stop = mn + (int32_t)(max_x * scale) - dx;
+  if (stop <= mx)
+    line_bounds(t->line, stop, &mn, &mx);
+  int w = mx - mn, h = t->ink_h + 2, top = t->ink_y - 1;
+  if (w <= 0 || t->ink_h <= 0)
     return;
 
-  const uint8_t *lut = glyph_lut(fg_color, bg_color);
-  pixman_image_fill_boxes(
-      PIXMAN_OP_OVER, fg, fg_color, 1,
-      &(pixman_box32_t){
-          .x1 = dx, .x2 = dx + w, .y1 = 0, .y2 = (int32_t)(buf_h * scale)});
-  for (int color = 0; color < 2; color++) {
-    cairo_surface_t *s = cairo_image_surface_create(
-        color ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_A8, w, h);
-    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS &&
-        render_runs(s, line, color, -mn, -top)) {
-      uint8_t *data = cairo_image_surface_get_data(s);
-      int stride = cairo_image_surface_get_stride(s);
-      if (!color)
-        for (int j = 0; j < h; j++)
-          for (int i = 0; i < w; i++)
-            data[j * stride + i] = lut[data[j * stride + i]];
-      pixman_image_t *img = pixman_image_create_bits(
-          color ? PIXMAN_a8r8g8b8 : PIXMAN_a8, w, h, (uint32_t *)data, stride);
-      if (img) {
-        if (color)
-          pixman_image_composite32(PIXMAN_OP_OVER, img, NULL, fg, 0, 0, 0, 0,
-                                   dx, dy + top, w, h);
-        pixman_image_composite32(PIXMAN_OP_OVER, img, NULL, fg_mask, 0, 0, 0,
-                                 0, dx, dy + top, w, h);
-        pixman_image_unref(img);
+  cairo_surface_t *gray = glyph_surface(t->line, false, w, h, -mn, -top);
+  cairo_surface_t *color = glyph_surface(t->line, true, w, h, -mn, -top);
+  if (gray || color) {
+    const uint8_t *lut = glyph_lut(fg_color, bg_color);
+    const uint8_t *gdata = gray ? cairo_image_surface_get_data(gray) : NULL;
+    const uint8_t *cdata = color ? cairo_image_surface_get_data(color) : NULL;
+    int gstride = gray ? cairo_image_surface_get_stride(gray) : 0;
+    int cstride = color ? cairo_image_surface_get_stride(color) : 0;
+    uint32_t *out = pixman_image_get_data(dst);
+    int ostride = pixman_image_get_stride(dst) / 4;
+    int ox = dx - g_ras_x, oy = dy + top - g_ras_y;
+    int i0 = ox < 0 ? -ox : 0, j0 = oy < 0 ? -oy : 0;
+    int i1 = pixman_image_get_width(dst) - ox;
+    int j1 = pixman_image_get_height(dst) - oy;
+    if (i1 > w)
+      i1 = w;
+    if (j1 > h)
+      j1 = h;
+    uint32_t fr = fg_color->red >> 8, fg = fg_color->green >> 8,
+             fb = fg_color->blue >> 8;
+    for (int j = j0; j < j1; j++) {
+      uint32_t *row = out + (oy + j) * ostride + ox;
+      const uint32_t *crow =
+          cdata ? (const uint32_t *)(cdata + j * cstride) : NULL;
+      for (int i = i0; i < i1; i++) {
+        uint32_t m = gdata ? lut[gdata[j * gstride + i]] : 0;
+        uint32_t r = fr, g = fg, b = fb;
+        if (crow) { // color glyphs over the text color, coverage accumulated
+          uint32_t c = crow[i], inv = 255 - (c >> 24);
+          r = sat8(((c >> 16) & 0xff) + mul8(r, inv));
+          g = sat8(((c >> 8) & 0xff) + mul8(g, inv));
+          b = sat8((c & 0xff) + mul8(b, inv));
+          m = sat8((c >> 24) + mul8(m, inv));
+        }
+        if (!m)
+          continue;
+        if (m == 255) { // solid: nothing of the background remains
+          row[i] = 0xff000000u | r << 16 | g << 8 | b;
+          continue;
+        }
+        // source (r, g, b, m) * m, over the destination
+        uint32_t a = mul8(m, m), inv = 255 - a, d = row[i];
+        uint32_t rb = add8x2(mul8x2(r << 16 | b, m), mul8x2(d & 0x00ff00ff, inv));
+        uint32_t ag = add8x2(a << 16 | mul8(g, m),
+                             mul8x2((d >> 8) & 0x00ff00ff, inv));
+        row[i] = ag << 8 | rb;
       }
     }
-    cairo_surface_destroy(s);
   }
+  if (gray)
+    cairo_surface_destroy(gray);
+  if (color)
+    cairo_surface_destroy(color);
 }

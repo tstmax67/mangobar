@@ -28,6 +28,9 @@ static uint64_t style_sig(const ModuleStyle *st) {
   h = hash_mix(h, (uint64_t)(uint32_t)st->max_width |
                       ((uint64_t)(uint32_t)st->text_align << 32));
   h = hash_mix(h, (uint64_t)(uint32_t)st->width);
+  uint64_t fs; // same padding and text, other font-size: a different raster
+  memcpy(&fs, &st->font_size, sizeof(fs));
+  h = hash_mix(h, fs);
   for (int i = 0; i < 4; i++) {
     h = hash_mix(h, (uint64_t)(uint32_t)st->border_w[i] |
                         ((uint64_t)((st->border_c_set >> i) & 1) << 32));
@@ -106,62 +109,6 @@ static void entry_signature(const Bar *bar, const ModuleEntry *e, char *ident,
   }
 }
 
-// Work layers (fg/mask/bg), shared by all bars of one size and only alive while
-// drawing. They are calloc'd (untouched pages cost no RAM), and freed after
-// SCRATCH_IDLE_MS without use.
-#define SCRATCH_SLOTS 2
-#define SCRATCH_IDLE_MS 3000
-typedef struct {
-  uint32_t w, h;
-  uint64_t last_use;
-  pixman_image_t *fg, *mask, *bg;
-} Scratch;
-static Scratch g_scratch[SCRATCH_SLOTS];
-
-static void scratch_free(Scratch *s) {
-  if (s->fg)
-    pixman_image_unref(s->fg);
-  if (s->mask)
-    pixman_image_unref(s->mask);
-  if (s->bg)
-    pixman_image_unref(s->bg);
-  *s = (Scratch){0};
-}
-
-static Scratch *scratch_get(uint32_t w, uint32_t h) {
-  static int victim;
-  Scratch *s = NULL;
-  uint64_t now = now_ms();
-  for (int i = 0; i < SCRATCH_SLOTS; i++) {
-    if (g_scratch[i].w == w && g_scratch[i].h == h) {
-      g_scratch[i].last_use = now;
-      return &g_scratch[i];
-    }
-    if (!s && !g_scratch[i].w)
-      s = &g_scratch[i];
-  }
-  if (!s) {
-    s = &g_scratch[victim];
-    victim = (victim + 1) % SCRATCH_SLOTS;
-  }
-  scratch_free(s);
-  uint32_t mstride = (w + 3) & ~3u; // A8 rows only need 1 byte per pixel
-  s->fg = pixman_image_create_bits(PIXMAN_a8r8g8b8, (int)w, (int)h, NULL,
-                                   (int)(w * 4));
-  s->mask = pixman_image_create_bits(PIXMAN_a8, (int)w, (int)h, NULL,
-                                     (int)mstride);
-  s->bg = pixman_image_create_bits(PIXMAN_a8r8g8b8, (int)w, (int)h, NULL,
-                                   (int)(w * 4));
-  if (!s->fg || !s->mask || !s->bg) {
-    scratch_free(s);
-    return NULL;
-  }
-  s->w = w;
-  s->h = h;
-  s->last_use = now;
-  return s;
-}
-
 static pixman_image_t *render_entry_raster(Bar *bar, const LaidEntry *le,
                                            uint32_t y, uint32_t buf_h,
                                            int scale, int top) {
@@ -172,50 +119,36 @@ static pixman_image_t *render_entry_raster(Bar *bar, const LaidEntry *le,
   if (x1 <= x0 || h <= 0)
     return NULL;
   int w = x1 - x0;
-  Scratch *sc = scratch_get(bar->width, bar->height);
-  if (!sc)
+  // Zeroed, so transparent. Everything is painted straight into it.
+  pixman_image_t *raster =
+      pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, NULL, w * 4);
+  if (!raster)
     return NULL;
-  pixman_box32_t box = {x0, y0, x1, y0 + h};
-  clear_box(sc->bg, box.x1, box.y1, box.x2, box.y2);
-  clear_box(sc->fg, box.x1, box.y1, box.x2, box.y2);
-  clear_box(sc->mask, box.x1, box.y1, box.x2, box.y2);
+  g_ras_x = x0;
+  g_ras_y = y0;
 
   bar_bg_cr = NULL;
-  uint32_t *bgdata = (uint32_t *)pixman_image_get_data(sc->bg);
-  if (bgdata) {
-    cairo_surface_t *cs = cairo_image_surface_create_for_data(
-        (unsigned char *)bgdata, CAIRO_FORMAT_ARGB32, bar->width, bar->height,
-        bar->width * 4);
-    if (cairo_surface_status(cs) == CAIRO_STATUS_SUCCESS) {
-      bar_bg_cr = cairo_create(cs);
-      cairo_scale(bar_bg_cr, bar->scale, bar->scale);
-      cairo_set_antialias(bar_bg_cr, CAIRO_ANTIALIAS_BEST);
-    }
-    cairo_surface_destroy(cs);
+  cairo_surface_t *cs = cairo_image_surface_create_for_data(
+      (unsigned char *)pixman_image_get_data(raster), CAIRO_FORMAT_ARGB32, w, h,
+      w * 4);
+  if (cairo_surface_status(cs) == CAIRO_STATUS_SUCCESS) {
+    cairo_surface_set_device_offset(cs, -x0, -y0); // keep bar coordinates
+    bar_bg_cr = cairo_create(cs);
+    cairo_scale(bar_bg_cr, bar->scale, bar->scale);
+    cairo_set_antialias(bar_bg_cr, CAIRO_ANTIALIAS_BEST);
   }
+  cairo_surface_destroy(cs);
 
   if (le->e.is_tray)
-    paint_tray_entry(bar, &le->e, &le->g, y, sc->fg, sc->mask, sc->bg,
-                     buf_h);
+    paint_tray_entry(bar, &le->e, &le->g, y, raster, buf_h);
   else
     paint_module(bar, le->e.module, le->e.tag, le->e.text, le->e.st, &le->g, y,
-                 sc->fg, sc->mask, sc->bg, buf_h);
+                 raster, buf_h);
 
   if (bar_bg_cr) {
     cairo_destroy(bar_bg_cr);
     bar_bg_cr = NULL;
   }
-
-  pixman_image_t *raster =
-      pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, NULL, w * 4);
-  if (!raster)
-    return NULL;
-  clear_box(raster, 0, 0, w, h);
-  pixman_image_composite32(PIXMAN_OP_OVER, sc->bg, NULL, raster, x0, y0, 0,
-                           0, 0, 0, w, h);
-  pixman_image_set_alpha_map(sc->fg, sc->mask, 0, 0);
-  pixman_image_composite32(PIXMAN_OP_OVER, sc->fg, sc->mask, raster, x0,
-                           y0, x0, y0, 0, 0, w, h);
   return raster;
 }
 
@@ -249,7 +182,94 @@ static void animate_entries(Bar *bar, char group, ModuleEntry *ents, int n,
   }
 }
 
+static void layout_rotate_stop(Bar *bar) {
+  if (bar->rot_from)
+    pixman_image_unref(bar->rot_from);
+  if (bar->rot_out)
+    pixman_image_unref(bar->rot_out);
+  bar->rot_from = bar->rot_out = NULL;
+}
+
+// Progress (0..1) along the cubic-bezier c at time x (0..1).
+static double layout_ease(const double c[4], double x) {
+  double lo = 0, hi = 1, t = x;
+  for (int i = 0; i < 20; i++) {
+    t = (lo + hi) / 2;
+    double u = 1 - t;
+    if (3 * u * u * t * c[0] + 3 * u * t * t * c[2] + t * t * t < x)
+      lo = t;
+    else
+      hi = t;
+  }
+  double u = 1 - t;
+  return 3 * u * u * t * c[1] + 3 * u * t * t * c[3] + t * t * t;
+}
+
+// Compose the old and new layout into rot_out, sliding within the bar's rows.
+static void layout_rotate_frame(Bar *bar, uint64_t now, DirtyList *dmg, int top,
+                                int h) {
+  if (!bar->rot_from)
+    return;
+  int w = (int)bar->width, height = (int)bar->height;
+  if (!bar->rot_start)
+    bar->rot_start = now;
+  double x = g_cfg.rotate_ms > 0
+                 ? (double)(now - bar->rot_start) / g_cfg.rotate_ms
+                 : 1;
+  dirty_add(dmg, 0, top, w, top + h);
+  if (x >= 1 || pixman_image_get_width(bar->rot_from) != w ||
+      pixman_image_get_height(bar->rot_from) != height) {
+    layout_rotate_stop(bar); // this frame commits the plain cache
+    return;
+  }
+  if (!bar->rot_out)
+    bar->rot_out = pixman_image_create_bits(PIXMAN_a8r8g8b8, w, height,
+                                            NULL, bar->stride);
+  if (!bar->rot_out) {
+    layout_rotate_stop(bar);
+    return;
+  }
+  pixman_image_composite32(PIXMAN_OP_SRC, bar->cache, NULL, bar->rot_out, 0, 0,
+                           0, 0, 0, 0, w, height);
+  bool up = bar->rot_dir > 0;
+  // Roll in narrow strips with staggered starts, so the two directions differ:
+  // up sweeps from the left edge, down sweeps from the right edge.
+  const int strip = 8;
+  const double stagger = 0.5; // share of the duration spent sweeping across
+  for (int sx = 0; sx < w; sx += strip) {
+    int sw = w - sx < strip ? w - sx : strip;
+    double pos = (sx + sw * 0.5) / w;
+    double t = (x - stagger * (up ? pos : 1 - pos)) / (1 - stagger);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    int s = (int)(layout_ease(g_cfg.rotate_curve, t) * h + 0.5);
+    s = s < 0 ? 0 : s > h ? h : s;
+    // Old layout leaves, new layout follows right behind it.
+    pixman_image_composite32(PIXMAN_OP_SRC, bar->rot_from, NULL, bar->rot_out,
+                             sx, up ? top + s : top, 0, 0, sx,
+                             up ? top : top + s, sw, h - s);
+    pixman_image_composite32(PIXMAN_OP_SRC, bar->cache, NULL, bar->rot_out, sx,
+                             up ? top : top + h - s, 0, 0, sx,
+                             up ? top + h - s : top, sw, s);
+  }
+  // Sides with unchanged modules stay put: paint them over the rolled strips.
+  for (int k = 0; k < 3; k++) {
+    if (!(bar->rot_static & (1u << k)))
+      continue;
+    int x0 = bar->side_x0[k] < bar->rot_x0[k] ? bar->side_x0[k]
+                                              : bar->rot_x0[k];
+    int x1 = bar->side_x1[k] > bar->rot_x1[k] ? bar->side_x1[k]
+                                              : bar->rot_x1[k];
+    x0 = x0 < 0 ? 0 : x0;
+    x1 = x1 > w ? w : x1;
+    if (x1 > x0)
+      pixman_image_composite32(PIXMAN_OP_SRC, bar->cache, NULL, bar->rot_out,
+                               x0, top, 0, 0, x0, top, x1 - x0, h);
+  }
+  bar->anim.running = true; // keep frame callbacks coming
+}
+
 static void bar_free_layers(Bar *bar) {
+  layout_rotate_stop(bar);
   if (bar->cache)
     pixman_image_unref(bar->cache);
   bar->cache = NULL;
@@ -413,7 +433,8 @@ static bool bar_commit(Bar *bar, const DirtyList *dmg) {
         if (st[3] > cy1) cy1 = st[3];
       }
     }
-    const uint8_t *src = (const uint8_t *)pixman_image_get_data(bar->cache);
+    const uint8_t *src = (const uint8_t *)pixman_image_get_data(
+        bar->rot_out ? bar->rot_out : bar->cache);
     uint8_t *dst = bar->buf_data[idx];
     if (cx1 - cx0 >= (int)bar->width) { // full-width rows are contiguous
       if (cy1 > cy0)
@@ -475,49 +496,57 @@ static void draw_bar(Bar *bar) {
   bar->hotspot_count = 0;
   bar->tray_hotspot_count = 0;
 
+  // The large arrays below are static (draw_bar never recurses): on the stack
+  // they made ~600 KB resident, as stack probing touches every page.
   uint32_t y = (uint32_t)g_rt->bar_top + (g_rt->bar_h + font->ascent - font->descent) / 2;
   uint32_t buf_h = g_rt->bar_h;
   int top = g_rt->bar_top;
 
-  LaidEntry laid[BAR_MAX_SLOTS];
-  char fit_left[MAX_MODULE_ENTRIES][256];
-  char fit_center[MAX_MODULE_ENTRIES][256];
+  static LaidEntry laid[BAR_MAX_SLOTS];
+  static char fit_left[MAX_MODULE_ENTRIES][256];
+  static char fit_center[MAX_MODULE_ENTRIES][256];
   int laid_n = 0;
 
   uint64_t now = now_ms();
   bar->anim_drawn_ms = now;
   anim_frame_begin(&bar->anim);
   tray_anim_update(bar, now); // pinned tray boxes: before any width is measured
-  ModuleStyle right_frames[MAX_MODULE_ENTRIES];
-  ModuleStyle center_frames[MAX_MODULE_ENTRIES];
-  ModuleStyle left_frames[MAX_MODULE_ENTRIES];
+  static ModuleStyle right_frames[MAX_MODULE_ENTRIES];
+  static ModuleStyle center_frames[MAX_MODULE_ENTRIES];
+  static ModuleStyle left_frames[MAX_MODULE_ENTRIES];
+
+  int layout = bar_layout(bar);
+  const int *order[3];
+  int count[3];
+  for (int k = 0; k < 3; k++)
+    order[k] = mango_layout_order(&g_cfg, layout, k, &count[k]);
 
   // --- Build right modules (width known before left/center layout) ---
-  ModuleEntry right_ents[MAX_MODULE_ENTRIES];
-  char right_texts[MAX_MODULE_ENTRIES][256];
-  char right_names[MAX_MODULE_ENTRIES][96];
+  static ModuleEntry right_ents[MAX_MODULE_ENTRIES];
+  static char right_texts[MAX_MODULE_ENTRIES][256];
+  static char right_names[MAX_MODULE_ENTRIES][96];
   int rtext_n = 0, rname_n = 0;
-  int right_n = build_box(bar, 2, g_cfg.right_order, g_cfg.right_count, right_ents,
+  int right_n = build_box(bar, 2, order[2], count[2], right_ents,
                 right_texts, right_names, &rtext_n, &rname_n);
   animate_entries(bar, 'r', right_ents, right_n, right_frames, now);
 
   // --- Center modules (built first: their width decides how much space the
   // left/right groups get) ---
-  ModuleEntry center_ents[MAX_MODULE_ENTRIES];
-  char center_texts[MAX_MODULE_ENTRIES][256];
-  char center_names[MAX_MODULE_ENTRIES][96];
+  static ModuleEntry center_ents[MAX_MODULE_ENTRIES];
+  static char center_texts[MAX_MODULE_ENTRIES][256];
+  static char center_names[MAX_MODULE_ENTRIES][96];
   int ctext_n = 0, cname_n = 0;
   int center_n =
-      build_box(bar, 1, g_cfg.center_order, g_cfg.center_count, center_ents,
+      build_box(bar, 1, order[1], count[1], center_ents,
                 center_texts, center_names, &ctext_n, &cname_n);
   animate_entries(bar, 'c', center_ents, center_n, center_frames, now);
 
   // --- Left modules (limited by center group or right group) ---
-  ModuleEntry scratch[MAX_MODULE_ENTRIES];
-  char scratch_texts[MAX_MODULE_ENTRIES][256];
-  char scratch_names[MAX_MODULE_ENTRIES][96];
+  static ModuleEntry scratch[MAX_MODULE_ENTRIES];
+  static char scratch_texts[MAX_MODULE_ENTRIES][256];
+  static char scratch_names[MAX_MODULE_ENTRIES][96];
   int stext_n = 0, sname_n = 0;
-  int left_n = build_box(bar, 0, g_cfg.left_order, g_cfg.left_count, scratch,
+  int left_n = build_box(bar, 0, order[0], count[0], scratch,
                 scratch_texts, scratch_names, &stext_n, &sname_n);
   animate_entries(bar, 'l', scratch, left_n, left_frames, now);
   anim_frame_end(&bar->anim);
@@ -640,6 +669,7 @@ static void draw_bar(Bar *bar) {
     x = g.end + me.gap_after;
   }
   uint32_t left_end = x;
+  int left_laid = laid_n;
 
   // Right group start: tray first, then right modules
   uint32_t right_start;
@@ -716,6 +746,8 @@ static void draw_bar(Bar *bar) {
     }
   }
 
+  int center_laid = laid_n;
+
   // Draw right group
   uint32_t cur_x = right_start;
   for (int i = 0; i < right_n && laid_n < BAR_MAX_SLOTS; i++) {
@@ -745,8 +777,7 @@ static void draw_bar(Bar *bar) {
       dirty_add(&dmg, mid_x0, mid_y0, mid_x1, mid_y1);
   }
 
-  BarSlot next[BAR_MAX_SLOTS];
-  memset(next, 0, sizeof(next));
+  static BarSlot next[BAR_MAX_SLOTS];
   bool prev_used[BAR_MAX_SLOTS];
   memset(prev_used, 0, sizeof(prev_used));
   int next_n = 0;
@@ -772,9 +803,24 @@ static void draw_bar(Bar *bar) {
     g->paint = g->x2;
   }
 
+  const int side_end[3] = {left_laid, center_laid, laid_n};
+  for (int k = 0, i = 0; k < 3; k++) {
+    int x0 = (int)bar->width, x1 = 0;
+    for (; i < side_end[k]; i++) {
+      int a = (int)laid[i].g.x0 * scale, b = (int)laid[i].g.paint * scale;
+      if (b <= a)
+        continue;
+      x0 = a < x0 ? a : x0;
+      x1 = b > x1 ? b : x1;
+    }
+    bar->side_x0[k] = x0;
+    bar->side_x1[k] = x1;
+  }
+
   for (int i = 0; i < laid_n && next_n < BAR_MAX_SLOTS; i++) {
     LaidEntry *le = &laid[i];
     BarSlot *ns = &next[next_n];
+    ns->raster = NULL;
     entry_signature(bar, &le->e, ns->ident, sizeof(ns->ident), ns->key,
                     sizeof(ns->key));
     ns->x0 = le->g.x0 * (uint32_t)scale;
@@ -799,7 +845,11 @@ static void draw_bar(Bar *bar) {
       fprintf(stderr, "[mpd] draw: key_same=%d text='%s'\n", key_same,
               le->e.text ? le->e.text : "");
 
-    if (ps && key_same && !bar->paint_all) {
+    // A clipped or stretched box can change size while its key stays the same
+    bool size_same = ps && ps->x1 - ps->x0 == ns->x1 - ns->x0 &&
+                     ps->y1 - ps->y0 == ns->y1 - ns->y0;
+    if (ps && key_same && size_same && (ps->raster || !painted) &&
+        !bar->paint_all) {
       ns->raster = ps->raster;
       ps->raster = NULL;
       if (!rect_same) {
@@ -856,7 +906,12 @@ static void draw_bar(Bar *bar) {
                    (int)next[i].y0, dmg.x0[r], dmg.y0[r], dmg.x1[r], dmg.y1[r]);
   }
 
-  if (getenv("MANGOBAR_DUMPPNG") && (bar->atags || bar->ctags) && dmg.n > 0) {
+  layout_rotate_frame(bar, now, &dmg, top * scale, (int)buf_h * scale);
+
+  static int dump_png = -1; // getenv() scans the environment: ask once
+  if (dump_png < 0)
+    dump_png = getenv("MANGOBAR_DUMPPNG") != NULL;
+  if (dump_png && (bar->atags || bar->ctags) && dmg.n > 0) {
     cairo_surface_t *dumps = cairo_image_surface_create_for_data(
         (unsigned char *)pixman_image_get_data(bar->cache),
         CAIRO_FORMAT_ARGB32, bar->width, bar->height, bar->stride);

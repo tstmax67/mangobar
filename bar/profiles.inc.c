@@ -107,14 +107,16 @@ static const char *module_container(const ProfileRuntime *rt,
   if (strcmp(module, "overview") == 0 || strcmp(module, "workspaces") == 0)
     module = "tags";
   const MangoConfig *c = &rt->profile->config;
-  const int *order[3] = {c->left_order, c->center_order, c->right_order};
-  const int count[3] = {c->left_count, c->center_count, c->right_count};
-  for (int k = 0; k < 3; k++)
-    for (int i = 0; i < count[k]; i++) {
-      char name[96];
-      module_css_name(c, order[k][i], name, sizeof(name));
-      if (strcmp(name, module) == 0)
-        return box_ids[k];
+  for (int f = 0; f <= c->layout_count; f++)
+    for (int k = 0; k < 3; k++) {
+      int count;
+      const int *order = mango_layout_order(c, f, k, &count);
+      for (int i = 0; i < count; i++) {
+        char name[96];
+        module_css_name(c, order[i], name, sizeof(name));
+        if (strcmp(name, module) == 0)
+          return box_ids[k];
+      }
     }
   return NULL;
 }

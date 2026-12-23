@@ -98,7 +98,10 @@ static void reload_read_events(void) {
 }
 
 static void reload_signal_handler(int signo) {
-  g_reload_sig = 1;
+  if (signo == SIGUSR2)
+    g_layout_sig = 1;
+  else
+    g_reload_sig = 1;
   if (signal_fd >= 0) {
     uint64_t one = 1;
     ssize_t r = write(signal_fd, &one, sizeof(one));
@@ -337,4 +340,5 @@ static void reload_init(const char *css_file) {
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = SA_RESTART;
   sigaction(SIGUSR1, &sa, NULL);
+  sigaction(SIGUSR2, &sa, NULL);
 }

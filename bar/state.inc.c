@@ -144,6 +144,15 @@ typedef struct Bar {
   bool wireplumber_available; // false while WirePlumber/default sink is missing
   char time_str[16];
   uint8_t alt_on[MANGOBAR_MAX_ALTS];
+  int layout_sel; // layout picked at runtime + 1; 0 = the config's "layout"
+  pixman_image_t *rot_from, *rot_out; // set while a layout rotation runs
+  uint64_t rot_start;                 // 0 = starts with the next frame
+  int rot_dir;                        // 1 up, -1 down
+  // Device-px span of the left/center/right modules: last drawn, and as it was
+  // when the rotation started
+  int side_x0[3], side_x1[3], rot_x0[3], rot_x1[3];
+  unsigned rot_static; // bit per side: same modules, so it does not slide
+  uint64_t layout_due_ms;             // next auto-rotation; 0 = not scheduled
   char net_ifname[64];
   char net_ssid[64]; // wireless SSID (empty for wired / disconnected)
   char net_ipaddr[64]; // IPv4 address of the active interface (empty if none)
@@ -456,6 +465,7 @@ static uint64_t g_reload_at; // debounce deadline (ms); 0 = nothing pending
 #define RELOAD_CONFIG 1
 #define RELOAD_STYLE 2
 static int g_reload_pend; // RELOAD_* bits waiting for the debounce
+static volatile sig_atomic_t g_layout_sig; // SIGUSR2 received
 static volatile sig_atomic_t g_reload_sig; // SIGUSR1 received
 static void reload_read_events(void);
 static void reload_tick(void);

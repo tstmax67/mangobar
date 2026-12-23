@@ -562,16 +562,63 @@ static void add_module(int *order, int *count, int id) {
     order[(*count)++] = id;
 }
 
-static void parse_module_list(cJSON *root, const char *key, int *order,
-                              int *count) {
+// Lists being expanded, to stop "layout/<name>" reference cycles
+typedef struct LayoutChain {
+  const cJSON *arr;
+  const struct LayoutChain *parent;
+} LayoutChain;
+
+// "layouts" entry called `name`, NULL if there is none
+static cJSON *find_layout(const cJSON *layouts, const char *name) {
+  cJSON *f;
+  cJSON_ArrayForEach(f, layouts) {
+    const char *n =
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(f, "name"));
+    if (n && strcmp(n, name) == 0)
+      return f;
+  }
+  return NULL;
+}
+
+static void parse_module_list(cJSON *root, const cJSON *layouts,
+                              const char *key, int *order, int *count,
+                              const LayoutChain *parent) {
   cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, key);
   if (!cJSON_IsArray(arr))
     return;
+  const LayoutChain chain = {arr, parent};
   cJSON *item;
   cJSON_ArrayForEach(item, arr) {
     if (!cJSON_IsString(item))
       continue;
     const char *name = item->valuestring;
+    // "layout/<name>[:left|center|right]": splice in a list of that layout at
+    // this spot, by default the same side as this one
+    if (strncmp(name, "layout/", 7) == 0) {
+      char target_name[64];
+      snprintf(target_name, sizeof(target_name), "%s", name + 7);
+      const char *side = key;
+      char *colon = strrchr(target_name, ':');
+      if (colon) {
+        const char *s = colon + 1;
+        const char *k = strcmp(s, "left") == 0     ? "modules-left"
+                        : strcmp(s, "center") == 0 ? "modules-center"
+                        : strcmp(s, "right") == 0  ? "modules-right"
+                                                   : NULL;
+        if (k) { // otherwise the ':' is part of the layout name
+          side = k;
+          *colon = '\0';
+        }
+      }
+      cJSON *target = find_layout(layouts, target_name);
+      cJSON *list = cJSON_GetObjectItemCaseSensitive(target, side);
+      const LayoutChain *c = &chain;
+      while (c && c->arr != list)
+        c = c->parent;
+      if (list && !c)
+        parse_module_list(target, layouts, side, order, count, &chain);
+      continue;
+    }
     if (strncmp(name, "custom/", 7) == 0) {
       MangoCustomModule *cm = find_custom(name + 7);
       if (cm)
@@ -591,13 +638,79 @@ static void parse_module_list(cJSON *root, const char *key, int *order,
   }
 }
 
+static void parse_layout_rotate(cJSON *root, MangoConfig *cfg) {
+  static const struct {
+    const char *name;
+    double c[4];
+  } curves[] = {{"ease-in-out", {0.42, 0, 0.58, 1}}, // first = default
+                {"ease", {0.25, 0.1, 0.25, 1}},
+                {"ease-in", {0.42, 0, 1, 1}},
+                {"ease-out", {0, 0, 0.58, 1}},
+                {"linear", {0, 0, 1, 1}}};
+  cfg->rotate_ms = 120;
+  cfg->rotate_interval_ms = 0;
+  cfg->rotate_hover_pause = true;
+  memcpy(cfg->rotate_curve, curves[0].c, sizeof(cfg->rotate_curve));
+  cJSON *r = cJSON_GetObjectItemCaseSensitive(root, "layout-rotate");
+  if (!cJSON_IsObject(r))
+    return;
+  double sec = cfg_double(r, "interval", 0); // seconds
+  if (sec > 0)
+    cfg->rotate_interval_ms =
+        (int)((sec < 1 ? 1 : sec > 86400 ? 86400 : sec) * 1000);
+  cfg->rotate_hover_pause = cfg_bool(r, "pause-on-hover", true);
+  int ms = cfg_int(r, "duration", cfg->rotate_ms);
+  cfg->rotate_ms = ms < 0 ? 0 : ms > 5000 ? 5000 : ms;
+  cJSON *e = cJSON_GetObjectItemCaseSensitive(r, "easing");
+  if (cJSON_IsString(e)) {
+    for (size_t i = 0; i < sizeof(curves) / sizeof(curves[0]); i++)
+      if (strcmp(e->valuestring, curves[i].name) == 0)
+        memcpy(cfg->rotate_curve, curves[i].c, sizeof(cfg->rotate_curve));
+  }
+}
+
 static void parse_modules(cJSON *root) {
+  parse_layout_rotate(root, parse_target);
   parse_target->left_count = parse_target->center_count = parse_target->right_count = 0;
-  parse_module_list(root, "modules-left", parse_target->left_order, &parse_target->left_count);
-  parse_module_list(root, "modules-center", parse_target->center_order,
-                    &parse_target->center_count);
-  parse_module_list(root, "modules-right", parse_target->right_order,
-                    &parse_target->right_count);
+  parse_target->layout_count = 0;
+  parse_target->default_layout_name[0] = '\0';
+
+  static const char *const keys[3] = {"modules-left", "modules-center",
+                                      "modules-right"};
+  int *order[3] = {parse_target->left_order, parse_target->center_order,
+                   parse_target->right_order};
+  int *count[3] = {&parse_target->left_count, &parse_target->center_count,
+                   &parse_target->right_count};
+
+  // The first entry of "layouts" is the default layout, the rest are extras.
+  bool have_default = false;
+  cJSON *layouts = cJSON_GetObjectItemCaseSensitive(root, "layouts");
+  cJSON *f;
+  cJSON_ArrayForEach(f, layouts) {
+    if (!cJSON_IsObject(f))
+      continue;
+    if (!have_default) {
+      have_default = true;
+      cfg_str(f, "name", parse_target->default_layout_name,
+              sizeof(parse_target->default_layout_name));
+      for (int k = 0; k < 3; k++)
+        parse_module_list(f, layouts, keys[k], order[k], count[k], NULL);
+      continue;
+    }
+    if (parse_target->layout_count >= MANGOBAR_MAX_LAYOUTS)
+      break;
+    struct MangoLayout *layout =
+        &parse_target->layouts[parse_target->layout_count++];
+    memset(layout, 0, sizeof(*layout));
+    cfg_str(f, "name", layout->name, sizeof(layout->name));
+    for (int k = 0; k < 3; k++)
+      parse_module_list(f, layouts, keys[k], layout->order[k], &layout->count[k],
+                        NULL);
+  }
+  // Without "layouts", the top-level modules-* lists are the only layout.
+  if (!have_default)
+    for (int k = 0; k < 3; k++)
+      parse_module_list(root, layouts, keys[k], order[k], count[k], NULL);
 }
 
 static void parse_module_configs(cJSON *root) {
@@ -1018,7 +1131,8 @@ static void parse_module_configs(cJSON *root) {
 }
 
 static void defaults_into(MangoConfig *cfg) {
-  memset(cfg, 0, sizeof(*cfg));
+  // `cfg` must be zeroed already. Not clearing it again keeps the unused parts
+  // of this ~370 KB struct out of resident memory.
   cfg->bar_height = 30;
   cfg->buffer_scale = 1;
   snprintf(cfg->font, sizeof(cfg->font), "%s",
@@ -1132,6 +1246,7 @@ static void defaults_into(MangoConfig *cfg) {
 }
 
 void mango_config_defaults(void) {
+  memset(g_cfg_ptr, 0, sizeof(*g_cfg_ptr));
   defaults_into(g_cfg_ptr);
 }
 
