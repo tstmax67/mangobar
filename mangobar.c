@@ -1,10 +1,17 @@
 #define _GNU_SOURCE
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <sys/socket.h>
 #include <cairo/cairo.h>
 #include <cjson/cJSON.h>
+#include <curl/curl.h>
+#include <qrencode.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <math.h>
+#include <ifaddrs.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <pango/pango.h>
 #include <pango/pangocairo.h>
 #include <pango/pangofc-font.h>
@@ -54,6 +61,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-util.h>
+#include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbregistry.h>
 
 #include "cursor-shape-v1-protocol.h"
@@ -101,6 +109,8 @@
 #include "bar/menu.inc.c" // tray menu popup
 
 #include "bar/tooltip.inc.c" // tooltips
+
+#include "bar/panel.inc.c" // @panel:wifi
 
 #include "bar/input.inc.c" // pointer and touch
 
@@ -277,8 +287,11 @@ int main(int argc, char **argv) {
   signal(SIGTERM, exit);
   signal(SIGINT, exit);
   signal(SIGCHLD, SIG_IGN); // reap action command children
+  // a dead pipe reader must not kill the bar (handler, so exec resets it)
+  signal(SIGPIPE, clip_broken_pipe);
 
   event_loop();
+  panel_close();
   if (popup.open)
     menu_close();
   if (ipc_fd >= 0)

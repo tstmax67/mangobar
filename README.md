@@ -33,6 +33,8 @@ Build tools: `meson`, `ninja`, `wayland-scanner` (part of `wayland`),
 Libraries:
 
 - `cjson`
+- `libcurl`
+- `libqrencode`
 - `wayland`
 - `wayland-protocols`
 - `pixman`
@@ -46,14 +48,14 @@ Libraries:
 Arch:
 
 ```sh
-sudo pacman -S --needed meson ninja cjson wayland wayland-protocols \
+sudo pacman -S --needed meson ninja cjson curl qrencode wayland wayland-protocols \
   pixman cairo pango wireplumber systemd-libs gdk-pixbuf2 libxkbcommon
 ```
 
 Debian/Ubuntu:
 
 ```sh
-sudo apt install meson ninja-build libcjson-dev libwayland-dev \
+sudo apt install meson ninja-build libcjson-dev libcurl4-openssl-dev libqrencode-dev libwayland-dev \
   wayland-protocols libpixman-1-dev libcairo2-dev \
   libpango1.0-dev wireplumber-dev libsystemd-dev libgdk-pixbuf-2.0-dev \
   libxkbcommon-dev pkg-config

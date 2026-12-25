@@ -16,7 +16,6 @@
 * {
     font-size: 12px;
     font-weight: bold;
-    color: #111111;
     border-radius: 0;
     padding: 0;
     margin: 0;
@@ -37,6 +36,7 @@
 #tooltip {
     margin-top: 4px;
     padding: 5px;
+    color: #ffffff;
 }
 #tray-popup {
     margin-top: 4px;
@@ -163,4 +163,21 @@ menuitem {
 }
 menuitem:hover {
     background-color: #494949;
+}
+
+/* ----------- panel -------------------- */
+#panel {
+  background-color: #121212;
+}
+#panel-tab.active {
+  background-color: #4c2794;
+}
+#panel-toggle {
+  background-color: #4c2794;
+}
+#panel-toggle-knob.busy {
+  background-color: #0d0d0d;
+}
+#panel-toggle-knob.disabled {
+  background-color: #000000;
 }

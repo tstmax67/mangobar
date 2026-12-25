@@ -467,6 +467,7 @@ static void trim_tick(uint64_t now) {
 
 // Release memory that is only needed while drawing. Returns true while more
 // housekeeping is still pending (so the loop wakes for it).
+static bool panel_is_open(void);
 static bool idle_trim(uint64_t now) {
   bool pending = false;
   Bar *b;
@@ -481,7 +482,7 @@ static bool idle_trim(uint64_t now) {
     }
   }
   if (g_pango_live) {
-    if (tip.shown || popup.open || now - g_pango_ms < PANGO_IDLE_MS) {
+    if (tip.shown || popup.open || panel_is_open() || now - g_pango_ms < PANGO_IDLE_MS) {
       pending = true;
     } else {
       g_pango_live = false;

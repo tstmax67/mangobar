@@ -336,3 +336,50 @@ Anywhere a color is accepted (`color`, `background`, borders, gradient stops):
 
 Both take `#hex`, `@variables`, or each other, e.g.
 `shade(mix(@a, @b, 0.5), 1.2)`.
+
+## Panel
+
+| Selector | States | Properties |
+| --- | --- | --- |
+| `#panel-tab` | `.active`, `:hover` | `margin`, `padding` (without `:hover` / `:focus`), `border-*`, `background`, `background-color`, `color`, `font-size`, `font-weight` |
+| `#panel-button` | `:hover` | `border-*`, `background`, `background-color`, `color`, `font-size`, `font-weight` |
+| `#panel-button-forget`, `-connect`, `-cancel`, `-qr`, `-pair`, `-unpair`, `-confirm` | `:hover` | `border-*`, `background`, `background-color`, `color`, `font-size`, `font-weight`; override `#panel-button` |
+| `#panel-search` | `:hover`, `:focus` | same; `color` / `font-*` only without a state |
+| `#panel-password` | `:focus` | same as `#panel-search` |
+| `#panel-password-eye` | `:hover` | `color`, `font-size`, `font-weight`, `border-*`, `background`, `background-color` |
+| `#panel-copy`, `#panel-disconnect` | `:hover` | same as `#panel-password-eye` |
+| `#panel-header` | | `color`, `font-size`, `font-weight` |
+| `#panel-subheader` | | `color`, `font-size`, `font-weight` |
+| `#panel-status` | | `color`, `font-size`, `font-weight` |
+| `#panel-dns` (whole table) | | `border-*`; radius rounds the outer corners only, row dividers follow the top border |
+| `#panel-dns-row` | | `background`, `background-color` |
+| `#panel-dns-row-name`, `#panel-dns-row-value` (left, right text) | | `color`, `font-*` |
+| `#panel-entry` | `.open`, `:hover` | `border-*`, `background`, `background-color` |
+| `#panel-info` | | `border-*`, `background`, `background-color` |
+| `#panel-info-text` | `:hover` | `color`, `font-size`, `font-weight` |
+| `#panel-entry-icon`, `#panel-entry-icon-right`, `#panel-entry-title`, `#panel-entry-sub` | | `color`, `font-size`, `font-weight` |
+| `#panel-refresh` | `:hover`, `.disabled` | `color`, `font-size`, `border-*`, `background`, `background-color` |
+| `#panel` | | `border-*`, `background`, `background-color`, `margin`, `padding` |
+| `#panel-toggle` | `.active` (on), `:hover`, `.disabled`, `.busy` | `border-*`, `background`, `background-color` |
+| `#panel-toggle-knob` | `.active` (on), `:hover`, `.disabled`, `.busy` | same |
+
+`margin-top` is the gap below the bar, the other sides are the
+minimum distance to the screen edge.
+A toggle that is off uses `.disabled` too, and can still be clicked to turn
+it on. A toggle is `.busy` while switching and ignores clicks; `.disabled` styles
+apply to it too, with `.busy` on top.
+
+```css
+#panel-tab { color: #908caa; border-radius: 8px; }
+#panel-tab.active { background: #8b5cf6; color: #ffffff; }
+#panel-tab:hover { border: 1px solid #c4a7e7; }
+#panel-search:focus { border: 1px solid #8b5cf6; }
+#panel-header { font-size: 16px; }
+#panel-subheader { color: #c4a7e7; }
+#panel-refresh.disabled { color: #56526e; }
+#panel-refresh:hover { background: #393552; }
+#panel { border-radius: 12px; padding: 12px; margin: 6px 8px; }
+#panel-toggle { border-radius: 10px; }
+#panel-toggle.active { background: #8b5cf6; }
+#panel-toggle-knob { border-radius: 8px; background: #ffffff; }
+```

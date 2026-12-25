@@ -307,6 +307,8 @@ static void adjust_wireplumber_scroll(Bar *bar, int direction);
 static void toggle_wireplumber_mute(void);
 static void switch_wireplumber_output(void);
 
+static void panel_toggle(Bar *bar, const char *name);
+
 static void run_action(Bar *bar, const char *module, const char *cmd) {
   // "@layout:<target>[; <command>]": run the command, then switch
   if (strncmp(cmd, "@layout:", 8) == 0) {
@@ -322,6 +324,10 @@ static void run_action(Bar *bar, const char *module, const char *cmd) {
         run_action(bar, module, then);
     }
     layout_switch(bar, target);
+    return;
+  }
+  if (strncmp(cmd, "@panel:", 7) == 0) {
+    panel_toggle(bar, cmd + 7);
     return;
   }
   if (strcmp(cmd, "@mute") == 0) {

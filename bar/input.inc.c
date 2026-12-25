@@ -19,6 +19,15 @@ static void wl_pointer_enter(void *data, struct wl_pointer *wl_pointer,
                              wl_fixed_t surface_x, wl_fixed_t surface_y) {
   pointer_x = wl_fixed_to_double(surface_x);
   pointer_y = wl_fixed_to_double(surface_y);
+  if (panel.open && (surface == panel.surf || surface == panel.grab)) {
+    panel.focus = surface == panel.surf ? 1 : 2;
+    pointer_bar = NULL;
+    if (cursor_shape_device)
+      wp_cursor_shape_device_v1_set_shape(
+          cursor_shape_device, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    panel_motion(pointer_x, pointer_y);
+    return;
+  }
   if (popup.open) {
     if (surface == popup.surface) {
       popup_pointer = true;
@@ -85,6 +94,10 @@ static void wl_pointer_leave(void *data, struct wl_pointer *wl_pointer,
   memset(axis_smooth_remainder, 0, sizeof(axis_smooth_remainder));
   frame_has_axis = false;
   axis_stop_mask = 0;
+  if (panel.focus) {
+    panel.focus = 0;
+    panel_motion(-1, -1);
+  }
   tooltip_hide();
   if (pointer_bar) {
     pointer_bar->hover_tag = -1;
@@ -100,6 +113,10 @@ static void wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
                               wl_fixed_t surface_y) {
   pointer_x = wl_fixed_to_double(surface_x);
   pointer_y = wl_fixed_to_double(surface_y);
+  if (panel.focus) {
+    panel_motion(pointer_x, pointer_y);
+    return;
+  }
   if (pointer_bar) {
     int hover = -1;
     for (int i = 0; i < pointer_bar->hotspot_count; i++) {
@@ -182,8 +199,17 @@ static void wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
     }
     return;
   }
+  if (panel.focus) {
+    clip_serial = serial;
+    panel_click(button);
+    return;
+  }
+  // A click on the bar dismisses the panel (and @panel must not reopen it)
+  panel_just_closed = panel.open;
+  panel_close();
   if (pointer_bar)
     dispatch_pointer_event(pointer_bar, pointer_x, pointer_y, button);
+  panel_just_closed = false;
 }
 
 static void wl_pointer_axis(void *data, struct wl_pointer *wl_pointer,
@@ -204,6 +230,10 @@ static void wl_pointer_axis_discrete(void *data, struct wl_pointer *wl_pointer,
 static void wl_pointer_frame(void *data, struct wl_pointer *wl_pointer) {
   // Axis events can arrive after the pointer left the bar. They do not belong
   // to a hotspot, so discard this frame without contaminating a later one.
+  if (panel.focus == 1) {
+    if (frame_has_axis)
+      panel_scroll_by(wl_fixed_to_double(axis_value[0]) * 3);
+  }
   if (!pointer_bar) {
     memset(axis_steps, 0, sizeof(axis_steps));
     memset(axis_value, 0, sizeof(axis_value));
@@ -366,6 +396,15 @@ static void wl_touch_down(void *data, struct wl_touch *wl_touch,
   }
   double x = wl_fixed_to_double(surface_x);
   double y = wl_fixed_to_double(surface_y);
+  if (panel.open && (surface == panel.surf || surface == panel.grab)) {
+    panel.focus = surface == panel.surf ? 1 : 2;
+    panel.px = x;
+    panel.py = y;
+    clip_serial = serial;
+    panel_click(BTN_LEFT);
+    panel.focus = 0;
+    return;
+  }
   Bar *bar = NULL;
   TouchTarget target = touch_target_at(surface, &bar);
   touch_state.active = true;

@@ -19,6 +19,8 @@ Libraries:
 | `wireplumber` (libwireplumber) | WirePlumber volume module |
 | `systemd-libs` | sd-bus (tray DBus) |
 | `gdk-pixbuf2` | Tray icon decoding |
+| `libcurl` | Public IP lookup |
+| `libqrencode` | QR code in the Wi-Fi panel |
 
 ### Arch
 
@@ -31,7 +33,7 @@ yay -S mangobar-git
 - Installation dependencies
 
 ```sh
-sudo apt install meson ninja-build libcjson-dev libwayland-dev \
+sudo apt install meson ninja-build libcjson-dev libcurl4-openssl-dev libqrencode-dev libwayland-dev \
   wayland-protocols libpixman-1-dev libcairo2-dev \
   libpango1.0-dev libwireplumber-0.5-dev libsystemd-dev libgdk-pixbuf-2.0-dev \
   libasound2-dev pkg-config

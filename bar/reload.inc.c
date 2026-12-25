@@ -213,6 +213,7 @@ static void reload_all(bool do_cfg, bool do_css) {
 
   // 4. Everything parsed: swap it in.
   tooltip_hide();
+  panel_close();
   if (popup.open)
     menu_close();
 

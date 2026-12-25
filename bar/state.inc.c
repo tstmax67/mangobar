@@ -221,6 +221,7 @@ static char g_cfg_font[256];  // config font as a fontconfig pattern
 static bool running = true;
 
 static struct wl_seat *seat;
+static struct wl_data_device_manager *data_manager;
 static struct wl_pointer *pointer;
 static struct wl_touch *touch;
 static struct wp_cursor_shape_manager_v1 *cursor_shape_manager;

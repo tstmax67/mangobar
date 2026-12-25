@@ -184,8 +184,10 @@ static const struct zxdg_output_v1_listener output_listener = {
     .description = output_description,
 };
 
+static bool g_seat_keyboard;
 static void seat_capabilities(void *data, struct wl_seat *wl_seat,
                               uint32_t capabilities) {
+  g_seat_keyboard = capabilities & WL_SEAT_CAPABILITY_KEYBOARD;
   bool has_pointer = capabilities & WL_SEAT_CAPABILITY_POINTER;
   bool has_touch = capabilities & WL_SEAT_CAPABILITY_TOUCH;
   if (has_pointer && !pointer) {
@@ -224,7 +226,8 @@ static void registry_global(void *data, struct wl_registry *registry,
     shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
   else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0)
     layer_shell =
-        wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 1);
+        wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface,
+                         version < 4 ? version : 4);
   else if (strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0) {
     cursor_shape_manager =
         wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface,
@@ -244,6 +247,8 @@ static void registry_global(void *data, struct wl_registry *registry,
       }
     }
   }
+  else if (strcmp(interface, wl_data_device_manager_interface.name) == 0)
+    data_manager = wl_registry_bind(registry, name, &wl_data_device_manager_interface, 1);
   else if (strcmp(interface, wl_seat_interface.name) == 0) {
     seat = wl_registry_bind(registry, name, &wl_seat_interface, 7);
     wl_seat_add_listener(seat, &seat_listener, NULL);
@@ -271,6 +276,7 @@ static void registry_global(void *data, struct wl_registry *registry,
 
 // Called when the menu/popup state references an output that is going away.
 static void menu_output_removed(struct wl_output *output);
+static void panel_output_removed(struct wl_output *output);
 static void tooltip_hide(void);
 
 static void registry_global_remove(void *data, struct wl_registry *registry,
@@ -285,6 +291,7 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
       pointer_bar = NULL;
     }
     menu_output_removed(bar->wl_output);
+    panel_output_removed(bar->wl_output);
     // Destroy Wayland resources.
     bar_destroy_surface(bar);
     if (bar->xdg_output)

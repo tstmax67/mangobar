@@ -7,9 +7,12 @@ cc = meson.get_compiler('c')
 add_project_arguments(cc.get_supported_arguments('-Wno-unused-parameter'),
                       language: 'c')
 add_project_arguments(cc.get_supported_arguments('-ffunction-sections',
-                      '-fdata-sections', '-fno-plt'), language: 'c')
+                      '-fdata-sections', '-fno-plt',
+                      '-fno-semantic-interposition', '-fvisibility=hidden',
+                      '-fno-asynchronous-unwind-tables'), language: 'c')
 add_project_link_arguments(cc.get_supported_link_arguments('-Wl,--as-needed',
-                           '-Wl,-z,now', '-Wl,--gc-sections'), language: 'c')
+                           '-Wl,-z,now', '-Wl,--gc-sections', '-Wl,-O1',
+                           '-Wl,--hash-style=gnu'), language: 'c')
 add_project_arguments('-DMANGOBAR_VERSION="' + meson.project_version() + '"',
                       language: 'c')
 
@@ -19,6 +22,8 @@ add_project_arguments('-D' + 'SDBUS_' + sdbus_dep.name().to_upper(), language: '
 deps = [
   dependency('threads'),
   dependency('wayland-client'),
+  dependency('libcurl'),
+  dependency('libqrencode'),
   dependency('fontconfig'),
   dependency('pixman-1'),
   dependency('cairo'),
@@ -30,6 +35,7 @@ deps = [
   dependency('libudev'),
   dependency('gdk-pixbuf-2.0'),
   dependency('xkbregistry'),
+  dependency('xkbcommon'),
   cc.find_library('rt'),
   cc.find_library('m', required: false),
   cc.find_library('cjson'),

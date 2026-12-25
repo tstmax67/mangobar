@@ -33,13 +33,14 @@ static int layout_auto_tick(void) {
 static void event_loop() {
   int wl_fd = wl_display_get_fd(display);
   bool trim_pending = false;
+  panel_netlink_open();
   while (running) {
     sync_used_modules();
     int tray_fd = tray ? tray_get_fd(tray) : -1;
-    struct pollfd fds[10 + CUSTOM_JOBS_MAX];
+    struct pollfd fds[21 + CUSTOM_JOBS_MAX];
     int bat_idx = -1;
     int nfds = 0, ipc_idx = -1, tray_idx = -1, wpa_idx = -1, udev_idx = -1;
-    int signal_idx = -1, reload_idx = -1, mpd_idx = -1;
+    int signal_idx = -1, reload_idx = -1, mpd_idx = -1, panel_idx = -1, connect_idx = -1, scan_idx = -1, mon_idx = -1, qr_idx = -1, secret_idx = -1, vpn_idx = -1, info_idx = -1, bt_idx = -1, bt_job_idx = -1, bt_scan_idx = -1, net_idx = -1;
     fds[nfds++] =
         (struct pollfd){.fd = wl_fd, .events = POLLIN | POLLERR | POLLHUP};
     if (signal_fd >= 0) {
@@ -81,11 +82,62 @@ static void event_loop() {
       reload_idx = nfds;
       fds[nfds++] = (struct pollfd){.fd = g_reload_fd, .events = POLLIN};
     }
+    if (panel.fd >= 0) {
+      panel_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = panel.fd, .events = POLLIN};
+    }
+    if (panel.cfd >= 0) {
+      connect_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = panel.cfd, .events = POLLIN};
+    }
+    if (panel.vfd >= 0) {
+      vpn_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = panel.vfd, .events = POLLIN};
+    }
+    if (panel.ifd >= 0) {
+      info_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = panel.ifd, .events = POLLIN};
+    }
+    if (bt.fd >= 0) {
+      bt_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = bt.fd, .events = POLLIN};
+    }
+    if (bt.job_fd >= 0) {
+      bt_job_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = bt.job_fd, .events = POLLIN};
+    }
+    if (bt.scan_fd >= 0) {
+      bt_scan_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = bt.scan_fd, .events = POLLIN};
+    }
+    if (panel.qfd >= 0) {
+      qr_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = panel.qfd, .events = POLLIN};
+    }
+    if (panel.pwfd >= 0) {
+      secret_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = panel.pwfd, .events = POLLIN};
+    }
+    if (panel.sfd >= 0) {
+      scan_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = panel.sfd, .events = POLLIN};
+    }
+    if (panel.mfd >= 0) {
+      mon_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = panel.mfd, .events = POLLIN};
+    }
+    if (g_netlink_fd >= 0) {
+      net_idx = nfds;
+      fds[nfds++] = (struct pollfd){.fd = g_netlink_fd, .events = POLLIN};
+    }
     nfds = custom_jobs_pollfds(fds, nfds);
     // Short timeout while refreshing or the menu is open.
     int timeout =
         poll_timeout_ms(&g_config_set.profiles[0].config, trim_pending);
     cap_ms(&timeout, mpd_timeout_ms());
+    cap_ms(&timeout, panel_net_timeout());
+    if (panel.open)
+      cap_ms(&timeout, panel.spin_ms[0] || panel.spin_ms[1] || panel.slide_ms ? 16 : panel.dirty_ms ? 100 : 500);
     int layout_ms = layout_auto_tick();
     if (layout_ms >= 0) // -1: no auto-rotation; poll() would block on it
       cap_ms(&timeout, layout_ms);
@@ -233,6 +285,43 @@ static void event_loop() {
         wl_list_for_each(b, &bar_list, link) b->redraw = true;
       }
     }
+    if (panel_idx >= 0 && panel.fd >= 0 &&
+        (fds[panel_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_read();
+    if (connect_idx >= 0 && panel.cfd >= 0 &&
+        (fds[connect_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_connect_read();
+    if (vpn_idx >= 0 && panel.vfd >= 0 &&
+        (fds[vpn_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_vpn_read();
+    if (info_idx >= 0 && panel.ifd >= 0 &&
+        (fds[info_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_info_read();
+    if (bt_idx >= 0 && bt.fd >= 0 &&
+        (fds[bt_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_bt_read();
+    if (bt_job_idx >= 0 && bt.job_fd >= 0 &&
+        (fds[bt_job_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_bt_job_read();
+    if (bt_scan_idx >= 0 && bt.scan_fd >= 0 &&
+        (fds[bt_scan_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_bt_scan_read();
+    if (qr_idx >= 0 && panel.qfd >= 0 &&
+        (fds[qr_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_qr_read();
+    if (secret_idx >= 0 && panel.pwfd >= 0 &&
+        (fds[secret_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_secret_read();
+    if (scan_idx >= 0 && panel.sfd >= 0 &&
+        (fds[scan_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_scan_read();
+    if (mon_idx >= 0 && panel.mfd >= 0 &&
+        (fds[mon_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+      panel_monitor_read();
+    if (net_idx >= 0 && (fds[net_idx].revents & (POLLIN | POLLERR)))
+      panel_netlink_read();
+    panel_tick();
+    panel_info_tick();
     reload_tick();
     if (sys_refresh) {
       sys_refresh = false;
@@ -300,12 +389,14 @@ static void event_loop() {
         }
       }
       // Polled modules honor their own interval when configured.
-      if (sec - last_cpu_sec >= effective_interval(poll_cfg->cpu_interval)) {
+      if ((g_used & USE_CPU) &&
+          sec - last_cpu_sec >= effective_interval(poll_cfg->cpu_interval)) {
         last_cpu_sec = tick_grid(sec, effective_interval(poll_cfg->cpu_interval));
         update_cpu();
         sys_changed = true;
       }
-      if (sec - last_mem_sec >= effective_interval(poll_cfg->mem_interval)) {
+      if ((g_used & USE_MEM) &&
+          sec - last_mem_sec >= effective_interval(poll_cfg->mem_interval)) {
         last_mem_sec = tick_grid(sec, effective_interval(poll_cfg->mem_interval));
         update_mem();
         sys_changed = true;

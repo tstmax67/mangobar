@@ -635,7 +635,8 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
     bool is_menu_rule = strstr(selector, "menu") != NULL;
     bool is_tooltip_rule = strstr(selector, "#tooltip") != NULL;
     // #tray-popup shares the tooltip box model (vertical padding / margin)
-    s_decl_tooltip = is_tooltip_rule || strstr(selector, "#tray-popup") != NULL;
+    s_decl_tooltip = is_tooltip_rule || strstr(selector, "#tray-popup") != NULL ||
+                     strstr(selector, "#panel") != NULL;
     s_font_weight_global = selector_targets_whole_bar(selector);
     bool is_bar_rule = selector_is_bar(selector);
 
