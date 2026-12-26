@@ -23,6 +23,7 @@ typedef struct {
   int gap; // space between children (containers, #workspaces)
   int radius; // -1=pill, >=0 explicit radius (0=square)
   int min_width; // minimum content width (no padding / margins)
+  int hold_w;    // content width kept while "format-hover" shows, not animated
   int outer_min; // minimum outer width (tag / layout buttons), not animated
   int max_width; // maximum content width, 0 = none
   int width; // fixed content width (no padding / margins), 0 = auto

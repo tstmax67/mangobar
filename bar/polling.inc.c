@@ -50,6 +50,8 @@ static uint64_t bar_poll_hash(const Bar *b, const MangoConfig *cfg) {
               fmt_has_seconds(cfg->clock_date_format);
   for (int i = 0; i < cfg->alt_count && i < MANGOBAR_MAX_ALTS && !secs; i++)
     secs = fmt_has_seconds(cfg->alts[i].fmt);
+  for (int i = 0; i < cfg->hover_count && !secs; i++)
+    secs = fmt_has_seconds(cfg->hovers[i].fmt);
   time_t t = wall_sec();
   long unit = secs ? (long)t : (long)(t / 60); // minute-level otherwise
   HMIX(unit);
@@ -390,6 +392,9 @@ static int clock_unit(void) {
       return 1;
     for (int i = 0; i < c->alt_count && i < MANGOBAR_MAX_ALTS; i++)
       if (fmt_has_seconds(c->alts[i].fmt))
+        return 1;
+    for (int i = 0; i < c->hover_count; i++)
+      if (fmt_has_seconds(c->hovers[i].fmt))
         return 1;
   }
   return 60;

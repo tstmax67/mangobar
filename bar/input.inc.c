@@ -103,6 +103,7 @@ static void wl_pointer_leave(void *data, struct wl_pointer *wl_pointer,
     pointer_bar->hover_tag = -1;
     pointer_bar->hover_module[0] = '\0';
     pointer_bar->hover_tray[0] = '\0';
+    hover_text_reset(pointer_bar);
     pointer_bar->redraw = true;
   }
   pointer_bar = NULL;
@@ -144,6 +145,9 @@ static void wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
     if (strcmp(hm, pointer_bar->hover_module) != 0) {
       snprintf(pointer_bar->hover_module, sizeof(pointer_bar->hover_module),
                "%s", hm);
+      hover_text_reset(pointer_bar);
+      if (hm[0])
+        pointer_bar->hover_since = now_ms();
       pointer_bar->redraw = true;
     }
     // Pinned tray icon under the pointer, for "#tray-item:hover"
@@ -181,6 +185,9 @@ static void wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
   if (state != WL_POINTER_BUTTON_STATE_PRESSED)
     return;
   tooltip_hide();
+  // A click brings the normal text back (and shows what it toggled)
+  if (pointer_bar)
+    hover_text_reset(pointer_bar);
   IPC_LOG("[pointer] button=%u x=%.1f y=%.1f bar=%s popup=%d\n", button,
           pointer_x, pointer_y, pointer_bar ? pointer_bar->name : "-",
           popup.open);

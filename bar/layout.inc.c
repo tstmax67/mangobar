@@ -229,7 +229,8 @@ static inline int module_content_w(const ModuleStyle *st, uint32_t tw) {
     return 0;
   if (st->width > 0)
     return st->width;
-  return (int)tw < st->min_width ? st->min_width : (int)tw;
+  int w = (int)tw < st->min_width ? st->min_width : (int)tw;
+  return w < st->hold_w ? st->hold_w : w;
 }
 static inline uint32_t module_outer_w(const ModuleStyle *st, int cw) {
   int w = cw + module_inset_l(st) + module_inset_r(st) + st->margin_l +
@@ -409,9 +410,68 @@ static int alt_index(const char *module) {
   return -1;
 }
 
-// Format string with format-alt applied when toggled.
+// The "format-hover" of `module`, or NULL. battery#<device> without its own
+// inherits the "battery" one.
+static const char *hover_cfg(const char *module) {
+  for (int i = 0; i < g_cfg.hover_count; i++)
+    if (strcmp(g_cfg.hovers[i].module, module) == 0)
+      return g_cfg.hovers[i].fmt;
+  if (strncmp(module, "battery#", 8) == 0)
+    return hover_cfg("battery");
+  return NULL;
+}
+
+// The "format-hover" to draw `module` with right now, or NULL.
+static const char *hover_fmt(const char *module, const Bar *bar) {
+  if (!bar->hover_text || strcmp(module, bar->hover_module) != 0)
+    return NULL;
+  return hover_cfg(module);
+}
+
+// Forget a shown or pending hover text.
+static void hover_text_reset(Bar *bar) {
+  if (bar->hover_text)
+    bar->redraw = true;
+  bar->hover_text = false;
+  bar->hover_since = 0;
+}
+
+// ms until the pending hover text is due, or -1.
+static int hover_text_wait_ms(const Bar *bar) {
+  if (!bar || !bar->profile || !bar->hover_since)
+    return -1;
+  uint64_t due =
+      bar->hover_since + (uint64_t)bar->profile->config.hover_delay_ms;
+  uint64_t now = now_ms();
+  return due > now ? (int)(due - now) + 1 : 0;
+}
+
+// Show the hover text once the pointer has rested long enough on a module.
+static void hover_text_tick(Bar *bar, double x) {
+  if (hover_text_wait_ms(bar) != 0)
+    return;
+  bar->hover_since = 0;
+  g_cfg_ptr = &bar->profile->config;
+  if (!hover_cfg(bar->hover_module))
+    return;
+  for (int i = 0; i < bar->hotspot_count; i++) {
+    const Hotspot *h = &bar->hotspots[i];
+    if (x >= h->x1 && x < h->x2 &&
+        strcmp(h->module, bar->hover_module) == 0) {
+      bar->hover_w = h->x2 - h->x1;
+      bar->hover_text = true;
+      bar->redraw = true;
+      return;
+    }
+  }
+}
+
+// Format string with format-hover, or format-alt when toggled, applied.
 static const char *module_fmt(const char *module, const char *fallback,
                               const Bar *bar) {
+  const char *hover = hover_fmt(module, bar);
+  if (hover)
+    return hover;
   int ai = alt_index(module);
   return (ai >= 0 && bar->alt_on[ai]) ? g_cfg.alts[ai].fmt : fallback;
 }
@@ -424,6 +484,9 @@ static bool custom_module_text(const Bar *bar, int ci, char *dst, size_t dstsz,
   const MangoCustomModule *cm = &g_cfg.customs[ci];
   snprintf(name, namesz, "custom-%s", cm->name);
   format_value(module_fmt(name, cm->format, bar), cm->output, "", dst, dstsz);
+  // An empty "format-hover" result must not hide the module under the pointer
+  if (!dst[0] && hover_fmt(name, bar))
+    snprintf(dst, dstsz, " ");
   return true;
 }
 

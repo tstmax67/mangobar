@@ -157,6 +157,11 @@ static void event_loop() {
         if (w >= 0 && w < timeout)
           timeout = w;
       }
+      {
+        int w = popup.open ? -1 : hover_text_wait_ms(pointer_bar);
+        if (w >= 0 && w < timeout)
+          timeout = w;
+      }
       if (tooltip_pending()) {
         uint64_t due = tip.since + TOOLTIP_DELAY_MS;
         int w = due > tn ? (int)(due - tn) + 1 : 0;
@@ -427,6 +432,8 @@ static void event_loop() {
     // Auto-open submenus on hover
     menu_hover_tick();
     tooltip_tick();
+    if (pointer_bar && !popup.open)
+      hover_text_tick(pointer_bar, pointer_x);
     {
       // Keep an open tooltip live (clock seconds, cpu, network speed...)
       uint64_t tn = now_ms();

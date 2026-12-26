@@ -132,6 +132,9 @@ typedef struct Bar {
   int hover_tag; // hovered tag index, -1 = none
   char hover_module[64]; // hovered non-tag module ("#module:hover"), "" = none
   char hover_tray[128];  // hovered pinned tray item ("#tray-item:hover"), "" = none
+  uint64_t hover_since;  // start of the "hover-delay" wait; 0 = not waiting
+  bool hover_text;       // hover_module shows its "format-hover"
+  uint32_t hover_w;      // its on-screen width just before that
   int battery_pct[MANGOBAR_MAX_BATTERIES];
   bool battery_present[MANGOBAR_MAX_BATTERIES];
   bool battery_on_ac[MANGOBAR_MAX_BATTERIES];

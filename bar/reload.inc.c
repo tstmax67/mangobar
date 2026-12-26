@@ -271,6 +271,8 @@ static void reload_all(bool do_cfg, bool do_css) {
         ? mango_config_set_match(&g_config_set, bar->name, &np)
         : MANGO_CONFIG_NO_MATCH;
     memset(bar->alt_on, 0, sizeof(bar->alt_on));
+    hover_text_reset(bar);
+    bar->hover_module[0] = '\0';
     bar->tray_hotspot_count = 0;
     bar->hotspot_count = 0;
     if (mt == MANGO_CONFIG_MATCH_ENABLED && np) {

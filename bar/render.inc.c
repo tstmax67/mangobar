@@ -27,7 +27,8 @@ static uint64_t style_sig(const ModuleStyle *st) {
                       (uint64_t)(uint32_t)st->min_width);
   h = hash_mix(h, (uint64_t)(uint32_t)st->max_width |
                       ((uint64_t)(uint32_t)st->text_align << 32));
-  h = hash_mix(h, (uint64_t)(uint32_t)st->width);
+  h = hash_mix(h, (uint64_t)(uint32_t)st->width |
+                      ((uint64_t)(uint32_t)st->hold_w << 32));
   uint64_t fs; // same padding and text, other font-size: a different raster
   memcpy(&fs, &st->font_size, sizeof(fs));
   h = hash_mix(h, fs);

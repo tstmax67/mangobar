@@ -293,6 +293,7 @@ static bool net_wants_speed(bool bar_only) {
   const char *f[] = {g_cfg.network_format, g_cfg.network_format_wifi,
                      g_cfg.network_format_ethernet,
                      g_cfg.network_format_disconnected,
+                     hover_cfg("network") ? hover_cfg("network") : "",
                      tf && tf->fmt[0] ? tf->fmt : ""};
   for (size_t i = 0; i < LENGTH(f); i++)
     if (strstr(f[i], "{up}") || strstr(f[i], "{down}"))

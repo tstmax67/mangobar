@@ -236,6 +236,9 @@ typedef struct {
   int action_count;
   MangoAltFormat alts[MANGOBAR_MAX_ALTS];
   int alt_count;
+  MangoAltFormat hovers[MANGOBAR_MAX_ALTS]; // "format-hover" per module
+  int hover_count;
+  int hover_delay_ms; // global "hover-delay" before "format-hover" shows
   MangoTooltipFormat tooltips[MANGOBAR_MAX_TOOLTIPS];
   int tooltip_count;
   MangoMaxLen max_lens[MANGOBAR_MAX_LENS];

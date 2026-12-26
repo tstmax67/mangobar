@@ -505,6 +505,51 @@ static void parse_states(cJSON *root, MangoConfig *cfg) {
   }
 }
 
+// "format-hover" of every module object: text shown while it is hovered
+static void parse_hovers(cJSON *root, MangoConfig *cfg) {
+  static const char *const names[][2] = {
+      {"memory", "mem"},          {"backlight", "brightness"},
+      {"window", "title"},        {"mango/window", "title"},
+      {"mango/layout", "layout"}, {"mango/keymode", "keymode"},
+      {"language", "keyboardlayout"},
+      {"mango/language", "keyboardlayout"},
+      {"hide_clients", "hideclients"},
+      {"clock#time", "clock"},    {"clock#date", "clock.date"}};
+  cJSON *m;
+  cJSON_ArrayForEach(m, root) {
+    const char *fmt = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(m, "format-hover"));
+    if (!m->string || !fmt || !*fmt)
+      continue;
+    // "clock" is ignored when "clock#time" exists, as for its other keys
+    if (strcmp(m->string, "clock") == 0 &&
+        cJSON_GetObjectItemCaseSensitive(root, "clock#time"))
+      continue;
+    char module[sizeof(cfg->hovers[0].module)];
+    if (strncmp(m->string, "custom/", 7) == 0)
+      snprintf(module, sizeof(module), "custom-%s", m->string + 7);
+    else
+      snprintf(module, sizeof(module), "%s", m->string);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+      if (strcmp(m->string, names[i][0]) == 0)
+        snprintf(module, sizeof(module), "%s", names[i][1]);
+    MangoAltFormat *h = NULL;
+    for (int i = 0; i < cfg->hover_count; i++)
+      if (strcmp(cfg->hovers[i].module, module) == 0)
+        h = &cfg->hovers[i];
+    if (!h) {
+      if (cfg->hover_count >= MANGOBAR_MAX_ALTS)
+        continue;
+      h = &cfg->hovers[cfg->hover_count++];
+      snprintf(h->module, sizeof(h->module), "%s", module);
+    }
+    if (strncmp(module, "clock", 5) == 0)
+      convert_clock_format(fmt, h->fmt, sizeof(h->fmt));
+    else
+      cfg_set(h->fmt, sizeof(h->fmt), fmt);
+  }
+}
+
 static void parse_battery_module(cJSON *m, MangoBatteryCfg *bc) {
   cfg_str(m, "format", bc->fmt, sizeof(bc->fmt));
   if (strcmp(bc->name, "battery") == 0)
@@ -1141,6 +1186,7 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->layer = 2; // TOP
   cfg->max_title_len = 50;
   cfg->tooltip_max_len = 0;
+  cfg->hover_delay_ms = 500;
   snprintf(cfg->ellipsis, sizeof(cfg->ellipsis), "%s", "...");
   cfg->sys_interval = 2;
   cfg->cpu_interval = 0; // fall back to sys_interval
@@ -1280,7 +1326,11 @@ static int parse_object_into(cJSON *root, MangoConfig *cfg) {
   MangoConfig *saved = parse_target;
   parse_target = cfg;
   parse_states(root, cfg);
+  parse_hovers(root, cfg);
   cJSON *v;
+  if ((v = cJSON_GetObjectItemCaseSensitive(root, "hover-delay")) &&
+      cJSON_IsNumber(v) && v->valuedouble >= 0)
+    cfg->hover_delay_ms = v->valuedouble > 60000 ? 60000 : v->valueint;
   if ((v = cJSON_GetObjectItemCaseSensitive(root, "height")) &&
       cJSON_IsNumber(v))
     cfg->bar_height = v->valueint;

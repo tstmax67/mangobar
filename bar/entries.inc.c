@@ -169,14 +169,18 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     break;
   case M_LAYOUT:
     dst = texts[(*text_n)++];
-    format_value(g_cfg.layout_format, bar->layout, "", dst, 256);
+    {
+      const char *hf = hover_fmt("layout", bar);
+      format_value(hf ? hf : g_cfg.layout_format, bar->layout, "", dst, 256);
+    }
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_layout,
                               .module = "layout", .tag = -1};
     break;
   case M_TITLE:
     if (bar->title[0]) {
       dst = texts[(*text_n)++];
-      format_value(g_cfg.title_format, bar->title, "", dst, 256);
+      const char *hf = hover_fmt("title", bar);
+      format_value(hf ? hf : g_cfg.title_format, bar->title, "", dst, 256);
       ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_title,
                                 .module = "title", .tag = -1};
     }
@@ -241,6 +245,9 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                                       bar->wireplumber_pct);
       }
       dst = texts[(*text_n)++];
+      const char *hf = hover_fmt("wireplumber", bar);
+      if (hf)
+        fmt = hf; // the icon still follows the muted / disconnected state
       format_wireplumber(fmt, bar->wireplumber_pct, icon,
                     bar->wireplumber_bt ? g_cfg.wireplumber_bt_icon : "", dst, 256);
       // Nothing to show: keep the module visible with a blank (a truly empty
@@ -277,10 +284,16 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     break;
   case M_MPD:
     dst = texts[(*text_n)++];
-    mpd_render(&g_cfg,
-               mpd_pick_format(&g_cfg, module_fmt("mpd", g_cfg.mpd_format, bar),
-                               false),
-               dst, 256);
+    {
+      // "format-hover" also wins over the per-state formats
+      const char *hf = hover_fmt("mpd", bar);
+      mpd_render(&g_cfg,
+                 hf ? hf
+                    : mpd_pick_format(
+                          &g_cfg, module_fmt("mpd", g_cfg.mpd_format, bar),
+                          false),
+                 dst, 256);
+    }
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_mpd,
                               .module = "mpd", .tag = -1,
                               .hover_states = {mpd_state_name()}};
@@ -324,8 +337,11 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
       char down[32], up[32];
       format_speed(bar->net_rx_kbps, down, sizeof(down));
       format_speed(bar->net_tx_kbps, up, sizeof(up));
-      if (ai >= 0 && bar->alt_on[ai]) {
-        format_network(g_cfg.alts[ai].fmt, bar->net_ifname, bar->net_ipaddr,
+      const char *over = hover_fmt("network", bar);
+      if (!over && ai >= 0 && bar->alt_on[ai])
+        over = g_cfg.alts[ai].fmt;
+      if (over) {
+        format_network(over, bar->net_ifname, bar->net_ipaddr,
                        bar->net_ssid, signal, strength, down, up, status, type,
                        icon, dst, 256);
       } else {
@@ -590,6 +606,25 @@ static int build_module_entries(Bar *bar, const int *order, int count,
                                           class_count(e), true));
         match_refresh(&hover_st);
         e->st = &hover_st;
+      }
+    }
+    // "format-hover": the module never gets narrower than it was, so it cannot
+    // slip out from under the pointer and flicker between the two texts.
+    if (bar->hover_text && bar->hover_module[0]) {
+      static ModuleStyle held_st;
+      for (int j = first; j < n; j++) {
+        ModuleEntry *e = &ents[j];
+        if (e->is_tray || !e->st || !e->module ||
+            !hover_fmt(e->module, bar))
+          continue;
+        held_st = *e->st;
+        int w = (int)bar->hover_w - module_inset_l(&held_st) -
+                module_inset_r(&held_st) - held_st.margin_l -
+                held_st.margin_r;
+        held_st.hold_w = w > 0 ? w : 0;
+        e->st = &held_st;
+        if (!e->text || !*e->text)
+          e->text = " "; // an empty result must not hide the module
       }
     }
     // CSS max-width: ellipsize the text so the module box (text + padding +

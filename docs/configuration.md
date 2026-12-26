@@ -24,6 +24,7 @@ profile syntax and examples.
 | `css` / `style` | string | — | Path to the CSS style file (overrides the default location) |
 | `ellipsis` | string | `...` | Marker for text cut by `max-length` / CSS `max-width` / CSS `width`; `""` cuts without a marker (see [`ellipsis`](#ellipsis)) |
 | `scroll-interval` | int (ms) | `0` | Debounce window for scroll actions (see below) |
+| `hover-delay` | int (ms) | `500` | How long the pointer must rest on a module before its [`format-hover`](#format-hover) shows; `0` is immediate, at most `60000`. Does not change the tooltip delay |
 | `smooth-scrolling-threshold` | float | `5.0` | Pointer-axis distance that produces one synthetic scroll step |
 | `sys-interval` | int (s) | `2` | Default refresh interval for polled modules (`cpu`, `memory`, `network`, `battery`, `clock`) |
 | `modules-left` | array | — | Modules anchored to the left edge |
@@ -124,6 +125,7 @@ Every module accepts the following options:
 | --- | --- | --- | --- |
 | `format` | string | module-specific | Display format; see each module page for placeholders |
 | `format-alt` | string | — | Alternate format; a left click toggles between the two |
+| `format-hover` | string | — | Format shown while the module is hovered; see [`format-hover`](#format-hover) |
 | `max-length` | int (px) | `0` (unlimited) | Maximum rendered text width in pixels; longer text is cut and marked with the `ellipsis` |
 | `ellipsis` | string | global value | Marker appended to text cut by `max-length` or CSS `width`/`max-width`; overrides the global `ellipsis` |
 | `scroll-interval` | int (ms) | global value | Per-module scroll debounce override |
@@ -224,6 +226,30 @@ configured).
     "format-alt": "↓{down} ↑{up}"
 }
 ```
+
+### `format-hover`
+
+`format-hover` replaces a module's text once the pointer has rested on it for
+`hover-delay` milliseconds, and the normal text returns when the pointer
+leaves. It takes the same placeholders as that module's `format`.
+
+```jsonc
+"hover-delay": 800,
+"cpu":        { "format": " {load}%", "format-hover": "load {load}" },
+"clock#time": { "format": " {:L%H:%M}", "format-hover": " {:L%H:%M:%S}" }
+```
+
+- Works on every text module, including `clock#date`, `battery#<device>`
+  (which falls back to `battery`) and `custom/<name>` (`{}` is the command
+  output). `workspaces` and `tray` do not support it.
+- While shown it takes precedence over `format-alt` and the state formats
+  (`format-muted`, `format-wifi`, ...).
+- A click brings the normal text back until the pointer leaves the module and
+  returns. Scrolling keeps the hover text.
+- The module grows to fit longer text but does not shrink below its previous
+  width, so it cannot move out from under the pointer. `max-length` and CSS
+  `width` / `max-width` still apply.
+- A tooltip, if the module has one, still appears on its own delay.
 
 ## Example
 
